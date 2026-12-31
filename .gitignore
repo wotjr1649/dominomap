@@ -1,0 +1,12 @@
+/.private/
+/target/
+/.work/
+/artifacts/
+
+# Local analysis databases and SQLite sidecar files
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
