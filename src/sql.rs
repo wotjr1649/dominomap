@@ -556,6 +556,8 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
             }
             if punctuation(tokens, index, ';')
                 || batch_separator(tokens, index)
+                // Receive is not reserved, so a column or a table can be named that.
+                || word(tokens, index, "RECEIVE") && word(tokens, index + 1, "TOP")
                 || cases == 0
                     && [
                         "SELECT",
@@ -580,7 +582,6 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
                         "GRANT",
                         "DENY",
                         "REVOKE",
-                        "RECEIVE",
                         "RESTORE",
                         "DROP",
                     ]
@@ -724,11 +725,15 @@ fn table_accesses(tokens: &[Token], start: usize, accesses: &mut Vec<Access>) {
     if let Some(index) = target_source {
         sources.remove(index);
     }
-    accesses.extend(sources.into_iter().map(|source| Access {
+    accesses.extend(sources.into_iter().map(read));
+}
+
+fn read(source: Source) -> Access {
+    Access {
         table: source.table,
         line: source.line,
         operation: Operation::Select,
-    }));
+    }
 }
 
 // Common table expression names, each with the tokens of the statement that
@@ -765,8 +770,9 @@ fn common_tables(tokens: &[Token]) -> Vec<(Range<usize>, &str)> {
 }
 
 // A MERGE action names no target of its own, and a rowset function is not a
-// table. Both write something this reader cannot follow.
-fn unread_write(tokens: &[Token], start: usize) -> Option<Operation> {
+// table. Both write something this reader cannot follow. Also returns where to
+// look for what a statement with a rowset target reads.
+fn unread_write(tokens: &[Token], start: usize) -> Option<(Operation, Option<usize>)> {
     let (operation, optional) = if word(tokens, start, "INSERT") {
         (Operation::Insert, "INTO")
     } else if word(tokens, start, "UPDATE") {
@@ -781,7 +787,9 @@ fn unread_write(tokens: &[Token], start: usize) -> Option<Operation> {
     let rowset = ["OPENDATASOURCE", "OPENQUERY", "OPENROWSET"]
         .iter()
         .any(|function| word(tokens, target, function));
-    (action || rowset).then_some(operation)
+    // INSERT reads through a SELECT, which is a statement of its own here.
+    let sources = (rowset && operation != Operation::Insert).then_some(target + 1);
+    (action || rowset).then_some((operation, sources))
 }
 
 // A common table expression is not a table, and its body records what it reads.
@@ -792,13 +800,6 @@ fn physical_accesses(
     common: &[(Range<usize>, &str)],
     accesses: &mut Vec<Access>,
 ) -> Option<Access> {
-    if let Some(operation) = unread_write(tokens, start) {
-        return Some(Access {
-            table: String::new(),
-            line: tokens[start].line,
-            operation,
-        });
-    }
     // These write verbs start no statement. FOR UPDATE belongs to a cursor or a
     // trigger. ON DELETE NO ACTION belongs to a foreign key, and since SET
     // NOCOUNT ON can precede a statement, the action is read too. The other
@@ -813,8 +814,19 @@ fn physical_accesses(
         return None;
     }
     let mut index = accesses.len();
-    table_accesses(tokens, start, accesses);
     let mut unread = None;
+    if let Some((operation, sources)) = unread_write(tokens, start) {
+        unread = Some(Access {
+            table: String::new(),
+            line: tokens[start].line,
+            operation,
+        });
+        if let Some(from) = sources {
+            accesses.extend(table_sources(tokens, from).into_iter().map(read));
+        }
+    } else {
+        table_accesses(tokens, start, accesses);
+    }
     while index < accesses.len() {
         let table = &accesses[index].table;
         if common

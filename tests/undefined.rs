@@ -630,6 +630,73 @@ fn the_legacy_reader_makes_no_table_from_a_keyword() {
 }
 
 #[test]
+fn the_legacy_reader_keeps_every_read_beside_a_name_it_cannot_follow() {
+    let tables = "CREATE TABLE dbo.Source(id int);\nGO\nCREATE TABLE dbo.Other(id int);\n";
+    let cases: &[(&str, bool)] = &[
+        // A rowset target stays unresolved, and what the statement reads does not.
+        (
+            "UPDATE OPENQUERY(Srv, 'q') SET qty = s.qty FROM dbo.Source AS s JOIN dbo.Other AS o ON o.id = s.id;",
+            true,
+        ),
+        (
+            "DELETE OPENROWSET('p', 's', 'q') FROM dbo.Source AS s, dbo.Other AS o;",
+            true,
+        ),
+        (
+            "DELETE FROM OPENDATASOURCE('p', 's').db.dbo.Far FROM dbo.Source s JOIN dbo.Other o ON 1 = 1;",
+            true,
+        ),
+        // Receive is not a reserved word.
+        (
+            "SELECT Receive FROM dbo.Source JOIN dbo.Other ON 1 = 1;",
+            false,
+        ),
+        (
+            "SELECT id FROM dbo.Source AS receive JOIN dbo.Other ON 1 = 1;",
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (body, writes_unread) in cases {
+        let quoted = body.replace('\'', "''");
+        for (form, text, unread) in [
+            (
+                "static",
+                (*body).to_owned(),
+                "Cannot resolve the write target to a single table",
+            ),
+            (
+                "dynamic",
+                format!("EXEC(N'{quoted}');"),
+                "target not resolved from fixed text",
+            ),
+        ] {
+            let sql = format!("CREATE PROC dbo.LookupStock AS\n{text}\n");
+            let dir = project(&[
+                ("StockLookup.cs", LOOKUP),
+                ("Tables.sql", tables),
+                ("Procs.sql", &sql),
+            ]);
+            let trace = ok(dir.path(), "legacy", &["trace", BUTTON]);
+            for table in ["dbo.Source", "dbo.Other"] {
+                let read = rows(&trace, "dbo.LookupStock", table);
+                if !read.iter().any(|f| f[3].contains("SELECT")) {
+                    wrong.push(format!("{form} {body:?}: no read of {table}"));
+                }
+            }
+            if trace.contains(unread) != *writes_unread {
+                wrong.push(format!("{form} {body:?}: unread write {}", !writes_unread));
+            }
+            let invented = undefined_tables(&dir.path().join("legacy.sqlite3"));
+            if !invented.is_empty() {
+                wrong.push(format!("{form} {body:?}: tables {invented:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
 fn a_dbo_link_says_why_it_is_inferred_and_impact_follows_the_same_rule() {
     for reader in READERS {
         let dir = project(&[
