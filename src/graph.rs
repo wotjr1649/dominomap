@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
-    csharp::{Call, Class, Method, RowState},
+    csharp::{Call, Class, Method, RowState, base_name, base_type},
     index::Changed,
     project::Projects,
     sql::{Operation, SqlFacts},
@@ -96,20 +96,75 @@ type Methods<'a> = HashMap<&'a str, Vec<Definition<'a>>>;
 pub(crate) type Classes = BTreeMap<(String, String), Class>;
 
 // Every declared method name. It decides which unknown receivers are reported.
-pub(crate) fn method_names<'a>(types: impl Iterator<Item = &'a Class>) -> HashSet<String> {
-    types
-        .flat_map(|c| &c.methods)
-        .filter(|m| !m.constructor)
-        .map(|m| m.name.clone())
-        .collect()
+// Constructors add entries that no method name can take: `new T` for one with
+// something to follow, `new T()` if it also takes nothing, and `setup T` for
+// one that only constructs. `setup T>U` says that constructing T constructs U.
+pub(crate) fn method_names<'a>(
+    types: impl Iterator<Item = (&'a str, &'a Class)>,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (owner, class) in types {
+        let owner = owner.rsplit('.').next().unwrap_or(owner);
+        for base in &class.bases {
+            names.insert(format!("setup {owner}>{}", base_name(base)));
+        }
+        for m in &class.methods {
+            if !m.constructor {
+                names.insert(m.name.clone());
+            } else if m.setup {
+                names.insert(format!("setup {}", m.name));
+                names.extend(
+                    m.calls
+                        .iter()
+                        .map(|call| format!("setup {}>{}", m.name, call.name)),
+                );
+            } else {
+                names.insert(format!("new {}", m.name));
+                if m.params.is_empty() {
+                    names.insert(format!("new {}()", m.name));
+                }
+            }
+        }
+    }
+    names
 }
 
+// Types whose constructors have something to follow, directly or through what
+// they construct. Others stay out of the graph.
+pub(crate) fn leading(names: &HashSet<String>) -> HashSet<&str> {
+    let mut found: HashSet<&str> = names
+        .iter()
+        .filter_map(|n| n.strip_prefix("new "))
+        .collect();
+    let chains: Vec<_> = names
+        .iter()
+        .filter_map(|n| n.strip_prefix("setup ")?.split_once('>'))
+        .collect();
+    loop {
+        let before = found.len();
+        for (from, to) in &chains {
+            if found.contains(to) {
+                found.insert(from);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+// A derived class runs a base constructor, and any part can name the base. So a
+// listed base counts as constructed.
 pub(crate) fn constructions<'a>(types: impl Iterator<Item = &'a Class>) -> HashSet<String> {
     types
-        .flat_map(|c| &c.methods)
-        .flat_map(|m| &m.calls)
-        .filter(|c| c.construction)
-        .map(|c| c.name.clone())
+        .flat_map(|c| {
+            let calls = c.methods.iter().flat_map(|m| &m.calls);
+            let bases = c.bases.iter().map(|base| base_name(base).to_owned());
+            calls
+                .filter(|c| c.construction)
+                .map(|c| c.name.clone())
+                .chain(bases)
+        })
         .collect()
 }
 
@@ -224,6 +279,35 @@ fn candidates<'a>(methods: &'a Methods<'_>, name: &str) -> &'a [Definition<'a>] 
     methods.get(name).map(Vec::as_slice).unwrap_or_default()
 }
 
+// Methods or constructors that `owner` itself declares and the caller can see.
+fn matching<'a>(
+    methods: &'a Methods<'_>,
+    projects: &Projects,
+    d: &Definition,
+    call: &Call,
+    owner: &str,
+    name: &str,
+) -> Vec<&'a Definition<'a>> {
+    let proxy = matches!(call.receiver.as_str(), "base.Channel" | "Channel");
+    // A constructor cannot chain to itself.
+    let chained = call.construction && call.receiver == "this";
+    let mut options: Vec<_> = candidates(methods, name)
+        .iter()
+        .filter(|other| {
+            other.owner == owner
+                && other.method.constructor == call.construction
+                && projects.references(d.project, other.project)
+                && (!proxy || (other.class.contract && other.method.operation))
+                && other.method.params.len() == call.arity
+                && !(chained && other.id == d.id)
+        })
+        .collect();
+    if options.iter().any(|t| t.project == d.project) {
+        options.retain(|t| t.project == d.project);
+    }
+    options
+}
+
 // Reuse only overload selection, and only within one project and refresh.
 // Conditions, row state, parameter evidence and positions belong to each site.
 #[derive(Hash, PartialEq, Eq)]
@@ -321,7 +405,11 @@ impl Graph {
             changed,
             &sql_targets,
             &constructions(types.values()),
-            &method_names(types.values()),
+            &method_names(
+                types
+                    .iter()
+                    .map(|((_, name), class)| (name.as_str(), class)),
+            ),
         );
         graph
     }
@@ -336,6 +424,9 @@ impl Graph {
         scanned: &HashSet<String>,
     ) {
         let graph = self;
+        let leading = leading(scanned);
+        // A constructor with nothing to follow is not part of the graph.
+        let dead = |m: &Method| m.constructor && !leading.contains(m.name.as_str());
         let mut methods = Methods::new();
         let mut decisions = HashMap::new();
         let mut slots = Vec::new();
@@ -366,7 +457,7 @@ impl Graph {
                 *counts.entry(&m.name).or_insert(0) += 1;
             }
             for (i, method) in class.methods.iter().enumerate() {
-                if read_only && !requested.contains(method.name.as_str()) {
+                if dead(method) || read_only && !requested.contains(method.name.as_str()) {
                     continue;
                 }
                 let kind = if class.contract {
@@ -480,6 +571,9 @@ impl Graph {
             }
             let rebind = changed.rebind.get(key);
             for (i, m) in class.methods.iter().enumerate() {
+                if dead(m) {
+                    continue;
+                }
                 let slot = slots.next().unwrap();
                 if !changed.method(key, i) {
                     continue;
@@ -534,7 +628,9 @@ impl Graph {
                         .local_type
                         .as_ref()
                         .or_else(|| class.fields.get(&call.receiver));
-                    if ty.is_some_and(|t| t.rsplit('.').next() == Some("SqlDataAdapter")) {
+                    if call.construction && call.receiver == "base" {
+                        graph.base_constructor(d, index, &methods, projects, scanned);
+                    } else if ty.is_some_and(|t| t.rsplit('.').next() == Some("SqlDataAdapter")) {
                         graph.dispatch(d, call, &commands);
                     } else if receiver_type(owner, class, call).is_none() {
                         // Calls that no scanned method answers to would only add noise.
@@ -607,6 +703,42 @@ impl Graph {
         }
     }
 
+    // Any part can name the base class, so it is chosen after the parts are merged.
+    fn base_constructor(
+        &mut self,
+        d: &Definition,
+        index: usize,
+        methods: &Methods,
+        projects: &Projects,
+        scanned: &HashSet<String>,
+    ) {
+        let call = &d.method.calls[index];
+        let mut unmatched = false;
+        for base in &d.class.bases {
+            let name = base_name(base);
+            let base = base_type(base);
+            let options = matching(methods, projects, d, call, &qualified(d.owner, base), name);
+            if !options.is_empty() {
+                self.emit_call(d, index, base, &Selection::rank(call, options), false);
+                return;
+            }
+            unmatched |= scanned.contains(&if call.arity == 0 {
+                format!("new {name}()")
+            } else {
+                format!("new {name}")
+            });
+        }
+        // Most forms pass through a base outside the sources. Report only a base
+        // whose name some scanned constructor could answer to.
+        if unmatched {
+            self.stop(
+                d.id,
+                &call.site,
+                "No matching base definition for base(...)",
+            );
+        }
+    }
+
     fn call<'a>(
         &mut self,
         d: &'a Definition<'a>,
@@ -622,22 +754,7 @@ impl Graph {
             return;
         };
         let owner = qualified(d.owner, ty);
-        let direct = |owner: &str| {
-            let mut options: Vec<_> = candidates(methods, &call.name)
-                .iter()
-                .filter(|other| {
-                    other.owner == owner
-                        && other.method.constructor == call.construction
-                        && projects.references(d.project, other.project)
-                        && (!proxy || (other.class.contract && other.method.operation))
-                        && other.method.params.len() == call.arity
-                })
-                .collect();
-            if options.iter().any(|t| t.project == d.project) {
-                options.retain(|t| t.project == d.project);
-            }
-            options
-        };
+        let direct = |owner: &str| matching(methods, projects, d, call, owner, &call.name);
         if let Some(cache) = cache
             && !proxy
             && !call.construction

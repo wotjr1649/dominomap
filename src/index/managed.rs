@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{Changed, Facts, Update, merge_types};
 use crate::{
     csharp,
-    graph::{Classes, Graph, Site, SqlTargets, constructions, method_names, receiver_type},
+    graph::{
+        Classes, Graph, Site, SqlTargets, constructions, leading, method_names, receiver_type,
+    },
     project::{Projects, path_key},
     sql::{command_name, short_name},
 };
@@ -24,16 +26,20 @@ pub(super) struct Summary {
     names: Names,
 }
 
-// Method names that decide which unknown receivers are reported.
+// Names that decide which unknown receivers and base constructors are reported.
 #[derive(Default, Deserialize, Serialize)]
 struct Names {
     declared: Vec<String>,
     // Called here on a receiver whose type this file alone does not give.
+    // `base T` marks a class `T` that calls `base(...)`.
     unknown: Vec<String>,
 }
 
 fn names(types: &csharp::Types) -> Names {
-    let mut declared: Vec<_> = method_names(types.values()).into_iter().collect();
+    let mut declared: Vec<_> =
+        method_names(types.iter().map(|(name, class)| (name.as_str(), class)))
+            .into_iter()
+            .collect();
     declared.sort_unstable();
     let mut unknown: Vec<_> = types
         .iter()
@@ -48,6 +54,18 @@ fn names(types: &csharp::Types) -> Names {
                 .map(|call| call.name.clone())
         })
         .collect();
+    unknown.extend(
+        types
+            .iter()
+            .filter(|(_, class)| {
+                class
+                    .methods
+                    .iter()
+                    .flat_map(|m| &m.calls)
+                    .any(|call| call.construction && call.receiver == "base")
+            })
+            .map(|(owner, _)| format!("base {}", owner.rsplit('.').next().unwrap_or(owner))),
+    );
     unknown.sort_unstable();
     unknown.dedup();
     Names { declared, unknown }
@@ -287,11 +305,32 @@ pub(super) fn update(
     if old_calls != calls {
         return Ok(None);
     }
-    // A name that appears or disappears changes what an unknown receiver
-    // reports, also in methods and files that were not edited.
+    // Any part can name the base that a `base(...)` call needs.
+    let bases: HashSet<&str> = old_names
+        .iter()
+        .chain(&names)
+        .filter_map(|name| name.strip_prefix("setup ")?.split_once('>'))
+        .filter(|(class, _)| unknown.contains(&format!("base {class}")))
+        .map(|(_, used)| used)
+        .collect();
+    // A name that appears or disappears changes what an unknown receiver or an
+    // unmatched `base(...)` reports, also in methods and files not edited.
+    if old_names.symmetric_difference(&names).any(|name| {
+        unknown.contains(name)
+            || name
+                .strip_prefix("new ")
+                .is_some_and(|name| bases.contains(name.trim_end_matches("()")))
+    }) {
+        return Ok(None);
+    }
+    // A constructor can gain or lose something to follow through another type,
+    // and then its unchanged callers change too.
+    let (was, is) = (leading(&old_names), leading(&names));
     if old_names
-        .symmetric_difference(&names)
-        .any(|name| unknown.contains(name))
+        .iter()
+        .chain(&names)
+        .filter_map(|name| name.strip_prefix("setup ").filter(|n| !n.contains('>')))
+        .any(|name| was.contains(name) != is.contains(name))
     {
         return Ok(None);
     }
@@ -347,6 +386,9 @@ pub(super) fn update(
             }
             merge_types(&mut classes, path, &owners, types);
         }
+    }
+    for class in classes.values_mut() {
+        class.finish_controls();
     }
     let mut graph = Graph::default();
     let mut targets = SqlTargets::default();

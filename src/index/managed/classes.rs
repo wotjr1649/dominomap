@@ -43,7 +43,7 @@ pub(super) fn summarize(types: &csharp::Types) -> Vec<Links> {
                 bases: class
                     .bases
                     .iter()
-                    .map(|base| qualified(owner, base))
+                    .map(|base| qualified(owner, csharp::base_type(base)))
                     .collect(),
             }
         })

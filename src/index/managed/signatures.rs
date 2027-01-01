@@ -74,6 +74,7 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     params: m.params,
                     param_names: m.param_names,
                     constructor: m.constructor,
+                    setup: false,
                     inheritable: m.inheritable,
                     operation: m.operation,
                     calls: Vec::new(),

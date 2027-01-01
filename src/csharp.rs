@@ -23,32 +23,60 @@ pub(crate) struct Class {
     pub controls: BTreeMap<String, Control>,
     pub commands: BTreeMap<String, BTreeMap<String, Command>>,
     pub methods: Vec<Method>,
+    // Another file can hold more of this class.
+    #[serde(skip)]
+    pub partial: bool,
+}
+
+// `global::Shop.Repo<Order>` names the type `Shop.Repo`.
+pub(crate) fn base_type(base: &str) -> &str {
+    base.split('<')
+        .next()
+        .unwrap_or(base)
+        .trim_start_matches("global::")
+}
+
+// The same type without its namespace.
+pub(crate) fn base_name(base: &str) -> &str {
+    let name = base_type(base);
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+// A wired control, or a declared button whose click another part may wire.
+fn declared(name: &str, control: &Control, fields: &BTreeMap<String, String>) -> bool {
+    !control.clicks.is_empty()
+        || fields
+            .get(name)
+            .is_some_and(|ty| ty.ends_with("Button") || ty.ends_with("ButtonItem"))
 }
 
 impl Class {
     // Text assigned to a status field is an ordinary value, not a button name.
-    // Keep the label only for a wired control or a declared button whose click
-    // may be wired by a different partial class.
-    fn finish_controls(&mut self) {
-        self.controls.retain(|name, control| {
-            !control.clicks.is_empty()
-                || self
-                    .fields
-                    .get(name)
-                    .is_some_and(|ty| ty.ends_with("Button") || ty.ends_with("ButtonItem"))
-        });
+    // Only the whole class shows which controls are buttons, so call this after
+    // every partial declaration is merged.
+    pub fn finish_controls(&mut self) {
+        let fields = &self.fields;
+        self.controls
+            .retain(|name, control| declared(name, control, fields));
+        self.drop_caption_writes();
+    }
+
+    // Setting a button's caption is not reported as a written value.
+    fn drop_caption_writes(&mut self) {
         for method in &mut self.methods {
             method.effects.retain(|effect| {
-                let Some((control, "Text" | "Caption")) =
+                let Some((name, "Text" | "Caption")) =
                     effect.target.trim_start_matches("this.").rsplit_once('.')
                 else {
                     return true;
                 };
-                !self
-                    .controls
-                    .get(control)
-                    .and_then(|c| c.label.as_ref())
-                    .is_some_and(|(_, site)| site == &effect.site)
+                !self.controls.get(name).is_some_and(|control| {
+                    declared(name, control, &self.fields)
+                        && control
+                            .label
+                            .as_ref()
+                            .is_some_and(|(_, site)| site == &effect.site)
+                })
             });
         }
     }
@@ -87,18 +115,23 @@ impl Class {
         }
     }
 
-    pub fn merge(&mut self, other: Self) {
+    // `other` is one file's part. Parts arrive in path order, so the caption of a
+    // button does not depend on what a refresh read again.
+    pub fn merge(&mut self, mut other: Self) {
+        other.drop_caption_writes();
+        for (name, part) in std::mem::take(&mut other.controls) {
+            let own = declared(&name, &part, &other.fields);
+            let control = self.controls.entry(name).or_default();
+            if part.label.is_some() && (own || !control.own_label) {
+                control.label = part.label;
+                control.own_label = own;
+            }
+            control.clicks.extend(part.clicks);
+        }
         self.fields.extend(other.fields);
         self.bases.extend(other.bases);
         self.contract |= other.contract;
         self.channel = other.channel.or_else(|| self.channel.take());
-        for (name, other) in other.controls {
-            let control = self.controls.entry(name).or_default();
-            if other.label.is_some() {
-                control.label = other.label;
-            }
-            control.clicks.extend(other.clicks);
-        }
         for (adapter, commands) in other.commands {
             let target = self.commands.entry(adapter).or_default();
             for (kind, command) in commands {
@@ -121,6 +154,9 @@ impl Class {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Control {
     pub label: Option<(String, Site)>,
+    // The label comes from a part that declares or wires this control.
+    #[serde(skip)]
+    own_label: bool,
     // One entry per registration. An empty name is an expression not followed.
     // Older facts stored a single `click`, which is read as none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,6 +205,9 @@ pub(crate) struct Method {
     pub inheritable: bool,
     #[serde(default)]
     pub constructor: bool,
+    // A constructor that takes nothing, writes nothing and only constructs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
     #[serde(default)]
     pub effects: Vec<Effect>,
     pub operation: bool,
@@ -340,6 +379,8 @@ fn assignment(node: Node<'_>, source: &str, site: Site, nested: bool, class: &mu
     } else if matches!(property, "Text" | "Caption")
         // A lambda can change a caption later. The declared one names the button.
         && !nested
+        // `+=` adds to a caption. It does not name the button.
+        && field(node, "operator", source) == "="
         && let Some(label) = literal()
     {
         let control = class.controls.entry(receiver.into()).or_default();
@@ -390,6 +431,17 @@ struct Flow {
 struct Local {
     ty: Option<String>,
     flow: Flow,
+}
+
+// One written call: `a.B(x)`, `new T(x)` or a constructor initializer.
+struct Callee<'s, 't> {
+    node: Node<'t>,
+    written: Node<'t>,
+    construction: bool,
+    receiver: &'s str,
+    local_type: Option<String>,
+    name: &'s str,
+    target: Option<Node<'t>>,
 }
 
 struct Body<'s, 'c> {
@@ -630,6 +682,7 @@ impl Body<'_, '_> {
             param_names: Vec::new(),
             inheritable: false,
             constructor: false,
+            setup: false,
             effects: walk.effects,
             operation: false,
             calls: walk.calls,
@@ -637,18 +690,16 @@ impl Body<'_, '_> {
         self.class.methods.push(method);
     }
 
-    fn invocation(&mut self, node: Node<'_>, site: Site) {
+    fn invocation(&mut self, node: Node<'_>) {
         let src = self.source;
         let construction = node.kind() == "object_creation_expression";
         let Some(f) = node.child_by_field_name(if construction { "type" } else { "function" })
         else {
             return;
         };
-        let Some(args) = node.child_by_field_name("arguments") else {
+        let Some(arguments) = node.child_by_field_name("arguments") else {
             return;
         };
-        let args: Vec<_> = children(args).filter(|a| a.kind() == "argument").collect();
-        let first = args.first().copied().and_then(argument_value);
         let mut target = None;
         let mut written = node;
         let (receiver, local_type, name) = match f.kind() {
@@ -697,6 +748,65 @@ impl Body<'_, '_> {
             }
             _ => return,
         };
+        self.record(
+            Callee {
+                node,
+                written,
+                construction,
+                receiver,
+                local_type,
+                name,
+                target,
+            },
+            arguments,
+        );
+    }
+
+    // `base(...)` and `this(...)` run before the body, after their arguments.
+    fn initializer(&mut self, node: Node<'_>, class: &str) {
+        let Some(arguments) = child(node, "argument_list") else {
+            return;
+        };
+        self.visit(arguments);
+        let this = node
+            .children(&mut node.walk())
+            .any(|part| part.kind() == "this");
+        // Another part can name the base class, so the graph chooses it.
+        let (receiver, name) = if this {
+            ("this", class)
+        } else {
+            ("base", "base")
+        };
+        self.record(
+            Callee {
+                node,
+                written: node,
+                construction: true,
+                receiver,
+                local_type: None,
+                name,
+                target: None,
+            },
+            arguments,
+        );
+    }
+
+    fn record(&mut self, callee: Callee<'_, '_>, arguments: Node<'_>) {
+        let Callee {
+            node,
+            written,
+            construction,
+            receiver,
+            local_type,
+            name,
+            target,
+        } = callee;
+        let src = self.source;
+        let site = Site::new(self.file, node.start_position().row + 1);
+        let args: Vec<_> = children(arguments)
+            .filter(|a| a.kind() == "argument")
+            .collect();
+        let first = args.first().copied().and_then(argument_value);
         if name == "Add"
             && let Some(command) = receiver.strip_suffix(".Parameters")
             && let Some((adapter, kind)) = command.rsplit_once('.')
@@ -736,7 +846,8 @@ impl Body<'_, '_> {
                     .or_else(|| first.and_then(|a| self.filtered_rows(a).map(|(_, s)| s)))
             })
             .flatten();
-        let mut expression = describe(written, src);
+        // A constructor initializer starts with its colon.
+        let mut expression = describe(written, src).trim_start_matches(':').to_owned();
         if let Some(result) = result_target(written, src) {
             expression.push_str(&format!(" -> {result}"));
         }
@@ -971,7 +1082,7 @@ impl Body<'_, '_> {
                 for part in children(node) {
                     self.visit(part);
                 }
-                self.invocation(node, site());
+                self.invocation(node);
                 return;
             }
             "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
@@ -989,6 +1100,7 @@ impl Body<'_, '_> {
 fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
     class.contract |=
         node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
+    class.partial |= children(node).any(|n| n.kind() == "modifier" && text(n, source) == "partial");
     if let Some(list) = child(node, "base_list") {
         for base in children(list) {
             let name = text(base, source).replace(' ', "");
@@ -1046,21 +1158,25 @@ fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
             nested: false,
             deferred: false,
         };
+        if let Some(initializer) = child(member, "constructor_initializer") {
+            walk.initializer(initializer, field(member, "name", source));
+        }
         if let Some(body) = member.child_by_field_name("body") {
             local_functions(body, source, &mut walk.local_functions);
             walk.visit(body);
         }
         let method = member.kind() == "method_declaration";
-        if method
-            || !params.is_empty()
-            || !walk.effects.is_empty()
-            || walk.calls.iter().any(|call| !call.construction)
-        {
+        if method || !params.is_empty() || !walk.effects.is_empty() || !walk.calls.is_empty() {
             let modifiers: Vec<_> = children(member)
                 .filter(|n| n.kind() == "modifier")
                 .map(|n| text(n, source))
                 .collect();
+            let setup = !method
+                && params.is_empty()
+                && walk.effects.is_empty()
+                && walk.calls.iter().all(|call| call.construction);
             walk.class.methods.push(Method {
+                setup,
                 name: field(member, "name", source).into(),
                 site: Site::new(file, member.start_position().row + 1),
                 params,
@@ -1114,7 +1230,9 @@ pub(crate) fn extract(file: &str, source: &str, types: &mut Types) -> Result<Vec
         .ok_or_else(|| anyhow::anyhow!("Cannot parse {file}"))?;
     ensure!(!tree.root_node().has_error(), "C# syntax error in {file}");
     declarations(tree.root_node(), "", file, source, types);
-    for class in types.values_mut() {
+    // A class that is not partial is complete here, so its other text is not
+    // stored. A partial class is filtered after its parts are merged.
+    for class in types.values_mut().filter(|class| !class.partial) {
         class.finish_controls();
     }
     Ok(search::spans(tree.root_node(), source))

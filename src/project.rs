@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -10,46 +11,70 @@ pub(crate) struct Project {
 }
 
 // Read literal start tags and attributes without expanding MSBuild expressions.
-pub(crate) fn extract(mut source: &str) -> Project {
+// A damaged file must not replace the indexed ownership, so the XML structure
+// is checked: closed constructs, matching tags, quoted attributes and one root.
+pub(crate) fn extract(mut source: &str) -> Result<Project> {
+    const DAMAGED: &str = "Malformed project XML";
     let mut project = Project::default();
-    while let Some((_, rest)) = source.split_once('<') {
-        if let Some(comment) = rest.strip_prefix("!--") {
-            let Some((_, after)) = comment.split_once("-->") else {
-                break;
-            };
-            source = after;
-            continue;
-        }
-        if let Some(cdata) = rest.strip_prefix("![CDATA[") {
-            let Some((_, after)) = cdata.split_once("]]>") else {
-                break;
-            };
-            source = after;
+    let mut open = Vec::new();
+    let mut rooted = false;
+    loop {
+        let (text, rest) = match source.split_once('<') {
+            Some((text, rest)) => (text, Some(rest)),
+            None => (source, None),
+        };
+        ensure!(!open.is_empty() || text.trim().is_empty(), DAMAGED);
+        let Some(rest) = rest else {
+            break;
+        };
+        // A comment, CDATA section or processing instruction holds no element.
+        let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .into_iter()
+            .find_map(|(start, end)| Some((rest.strip_prefix(start)?, end)));
+        if let Some((body, end)) = skipped {
+            source = body.split_once(end).context(DAMAGED)?.1;
             continue;
         }
         let mut quote = None;
-        let Some(end) = rest.char_indices().find_map(|(index, ch)| {
-            match (quote, ch) {
-                (Some(open), ch) if open == ch => quote = None,
-                (None, '\'' | '"') => quote = Some(ch),
-                (None, '>') => return Some(index),
-                _ => {}
-            }
-            None
-        }) else {
-            break;
-        };
+        let end = rest
+            .char_indices()
+            .find_map(|(index, ch)| {
+                match (quote, ch) {
+                    (Some(open), ch) if open == ch => quote = None,
+                    (None, '\'' | '"') => quote = Some(ch),
+                    (None, '>') => return Some(index),
+                    _ => {}
+                }
+                None
+            })
+            .context(DAMAGED)?;
         source = &rest[end + 1..];
         let tag = &rest[..end];
-        let name_end = tag
-            .find(|ch: char| ch.is_whitespace() || ch == '/')
-            .unwrap_or(tag.len());
+        if tag.starts_with("!DOCTYPE") {
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            ensure!(open.pop() == Some(name.trim_end()), DAMAGED);
+            continue;
+        }
+        let (tag, empty) = match tag.strip_suffix('/') {
+            Some(tag) => (tag, true),
+            None => (tag, false),
+        };
+        let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
         let (name, attrs) = tag.split_at(name_end);
+        ensure!(is_name(name) && (!open.is_empty() || !rooted), DAMAGED);
+        rooted = true;
+        if !empty {
+            open.push(name);
+        }
+        let attrs = attributes(attrs).context(DAMAGED)?;
+        let value = |key| attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         match name {
-            "Project" => project.sdk |= attribute(attrs, "Sdk").is_some(),
+            "Project" => project.sdk |= value("Sdk").is_some(),
             "Sdk" => project.sdk = true,
             "Compile" | "ProjectReference" => {
-                if let Some(value) = attribute(attrs, "Include") {
+                if let Some(value) = value("Include") {
                     let items = if name == "Compile" {
                         &mut project.compiles
                     } else {
@@ -61,21 +86,36 @@ pub(crate) fn extract(mut source: &str) -> Project {
             _ => {}
         }
     }
-    project
+    ensure!(rooted && open.is_empty(), DAMAGED);
+    Ok(project)
 }
 
-fn attribute<'a>(mut attrs: &'a str, name: &str) -> Option<&'a str> {
+fn is_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-.:".contains(c))
+}
+
+// `None` unless every attribute is a separate `name="value"` pair.
+fn attributes(mut attrs: &str) -> Option<Vec<(&str, &str)>> {
+    let mut found = Vec::new();
     while !attrs.trim_start().is_empty() {
+        if !attrs.starts_with(char::is_whitespace) {
+            return None;
+        }
         let (key, rest) = attrs.trim_start().split_once('=')?;
+        let key = key.trim_end();
         let rest = rest.trim_start();
         let quote = rest.chars().next().filter(|ch| matches!(*ch, '\'' | '"'))?;
         let (value, after) = rest[1..].split_once(quote)?;
-        if key.trim_end() == name {
-            return Some(value);
+        if !is_name(key) || value.contains('<') {
+            return None;
         }
+        found.push((key, value));
         attrs = after;
     }
-    None
+    Some(found)
 }
 
 fn parent(path: &str) -> &str {
@@ -206,7 +246,8 @@ mod tests {
                     <!-- <Compile Include="Ignored.cs" /> -->
                     <ProjectReference Include = '../B/Same.csproj' />
                 </ItemGroup></Project>"#,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 "B/Same.csproj".into(),
@@ -214,7 +255,8 @@ mod tests {
                     r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
                     <Compile Include='..\Shared.cs' Link="Shared.cs" />
                 </ItemGroup></Project>"#,
-                ),
+                )
+                .unwrap(),
             ),
             ("B/Nested/Other.csproj".into(), Project::default()),
         ]));
@@ -233,5 +275,35 @@ mod tests {
         assert_eq!(Projects::default().owners("Outside.cs"), [""]);
         assert!(projects.references("A/Same.csproj", "B/Same.csproj"));
         assert!(!projects.references("B/Same.csproj", "A/Same.csproj"));
+    }
+
+    #[test]
+    fn damaged_xml_is_rejected() {
+        for source in [
+            "",
+            "<!-- only a comment -->",
+            "<Project>",
+            "<Project><ItemGroup></Project>",
+            "<Project></Project",
+            "<Project><Compile Include=\"A.cs\"",
+            "<Project><Compile Include=\"A.cs /></Project>",
+            "<Project><Compile Include=A.cs /></Project>",
+            "<Project><Compile Include=\"A.cs\"Link=\"B\" /></Project>",
+            "<Project><!-- </Project>",
+            "<Project><![CDATA[x</Project>",
+            "<?xml version=\"1.0\"?",
+            "<Project/><Project/>",
+            "<Project/>left over",
+            "<Project>\n<<<<<<< HEAD\n<Compile Include=\"A.cs\" />\n</Project>",
+        ] {
+            assert!(extract(source).is_err(), "{source}");
+        }
+        for source in [
+            "<Project />",
+            "<?xml version=\"1.0\"?>\n<Project\n  Sdk = 'x'\n></Project >\n<!-- end -->\n",
+            "<Project><A Condition=\"'$(B)' > '1'\">a > b</A><C/></Project>",
+        ] {
+            assert!(extract(source).is_ok(), "{source}");
+        }
     }
 }

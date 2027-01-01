@@ -19,6 +19,8 @@ dominomap will help developers follow a change across a desktop application and 
 - Follow calls inside lambdas and local functions as inferred links because the source does not show that they run.
 - If a receiver's type is unknown and a scanned method has the called name, record an unresolved step with the receiver and location. Leave out a call that matches no scanned method.
 - Keep each call site's arguments, branch conditions and early exits separate. Follow constructor arguments and the caller's return checks. Opening a dialog does not imply a click inside it.
+- Follow `base(...)` and `this(...)` initializers and the calls in their arguments, before the constructor body. A constructor that takes nothing, writes nothing and only creates objects is listed when something can be followed through it.
+- A `base(...)` call without a matching constructor is an unresolved step when a scanned constructor with the base's simple name could answer it: any such constructor if arguments are passed, otherwise a parameterless one. Other base calls add nothing, so a base outside the sources stays quiet.
 - Distinguish notification calls from state writes. Record the receiver and the source location without assuming delivery.
 - Follow procedure calls and identify the fixed parts of batches passed to `EXEC` or `sp_executesql`. Keep known and unknown targets from the same statement separate.
 - Search names, labels, comments and procedure headers. Match Korean text across spacing differences and show the original spelling.
@@ -29,7 +31,9 @@ The [multilingual design](../multilingual-architecture.md) describes proposed ex
 
 Every query reads and hashes the full content of each eligible file. File size, timestamps and other metadata never stand in for that check. [Up to eight threads](../scan-refresh.md#how-the-scan-works) share the work, counting the calling thread.
 
-Scan `.cs`, `.csproj` and `.sql` under the source root. Use literal `Compile Include` paths for project membership. SDK projects and projects without an explicit file list also include files under the nearest project directory. Shared files keep one context per project. Merge partial classes within that context.
+Scan `.cs`, `.csproj` and `.sql` under the source root. Use literal `Compile Include` paths for project membership. SDK projects and projects without an explicit file list also include files under the nearest project directory. Shared files keep one context per project. Merge partial classes within that context. A button and its click handler can be in another part than its caption. A caption set in a file that declares or wires the button wins over one from another file. Among equals, the file that sorts last by path wins.
+
+A project file must be well-formed enough to trust: one root, matching and closed tags, quoted attributes and closed comments, CDATA sections and processing instructions. The check does not validate entity references.
 
 Use direct `ProjectReference` paths to resolve cross-project calls. The [project tests](../../tests/projects.rs) show how adding a second reference can turn a single match into two inferred candidates. The scanner does not evaluate solution files, MSBuild imports, conditions, variables or wildcards.
 
@@ -37,7 +41,7 @@ Without project files, treat C# files as one source-only project. When project f
 
 For edits and deletions limited to C# and project inputs, [select affected classes](../class-refresh.md) inside the old and new connected project groups. Identify classes by project and qualified type name. Refresh declarations that share a file or form one partial class together. Reconnect affected callers and use other required method declarations as read-only destinations. Reuse stored SQL declarations.
 
-Cache constructor call names, method names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller.
+Cache constructor call names, method names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed and listed base names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller. The same applies when a constructor that a `base(...)` call could answer to appears or disappears, or a constructor that only creates objects gains or loses something to follow.
 
 For eligible C# edits, [narrow the selected classes to methods](../method-refresh.md#method-selection). A body-only edit updates its outgoing links. A declaration change also rechecks callers of the old and new names, including unresolved calls and all overload candidates. SQLite stores possible receiver types and called names per method. Keep the class plan when declarations or evidence cannot be separated safely.
 

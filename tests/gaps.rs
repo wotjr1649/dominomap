@@ -330,3 +330,302 @@ fn branches_loops_and_other_assignments_keep_every_value() {
         );
     }
 }
+
+const KEEP: &str = "CREATE TABLE dbo.Shelf (id int);\nGO\nCREATE PROC dbo.Keep AS\nINSERT INTO dbo.Shelf SELECT 1;\n";
+
+// Rows must match a new database after every edit.
+fn edited(root: &Path, name: &str, text: &str, args: &[&str]) -> String {
+    write(root, name, text);
+    refreshed(root, args).0
+}
+
+fn unmatched_base(out: &str, from: &str) -> usize {
+    out.lines()
+        .filter(|l| {
+            l.starts_with(&format!("{from}\t")) && l.contains("No matching base definition")
+        })
+        .count()
+}
+
+#[test]
+fn a_constructor_that_only_constructs_is_followed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Case.sql", KEEP);
+    write(
+        root,
+        "Panel.cs",
+        r#"partial class Panel {
+            void Init() { this.btn.Text = "Wrap"; this.btn.Click += Go; }
+            void Go() { var wrapper = new Wrapper(); }
+        }"#,
+    );
+    write(
+        root,
+        "Writer.cs",
+        r#"class Writer {
+            private SqlDataAdapter data;
+            public Writer() {
+                this.data.InsertCommand.CommandType = CommandType.StoredProcedure;
+                this.data.InsertCommand.CommandText = "dbo.Keep";
+                data.Update(rows);
+            }
+        }"#,
+    );
+    let wrapper = |body: &str| format!("class Wrapper {{ public Wrapper() {{ {body} }} }}");
+    write(root, "Wrapper.cs", &wrapper("var writer = new Writer();"));
+    let (out, _) = ok(root, &["trace", "Wrap"]);
+    assert!(
+        out.contains("Wrapper.Wrapper\tWriter.Writer\tconfirmed") && out.contains("dbo.Shelf"),
+        "{out}"
+    );
+    // A chain of such constructors, changed only at its far end.
+    let chain = |name: &str, body: &str| format!("class {name} {{ public {name}() {{ {body} }} }}");
+    write(
+        root,
+        "Wrapper.cs",
+        &chain("Wrapper", "var outer = new Outer();"),
+    );
+    write(
+        root,
+        "Outer.cs",
+        &chain("Outer", "var inner = new Inner();"),
+    );
+    for (body, saved) in [
+        ("var writer = new Writer();", true),
+        ("var plain = new Plain();", false),
+        ("var writer = new Writer();", true),
+    ] {
+        let out = edited(root, "Inner.cs", &chain("Inner", body), &["trace", "Wrap"]);
+        assert_eq!(out.contains("dbo.Shelf"), saved, "{body}: {out}");
+        // With nothing at the end, the chain does not hide where the path stops.
+        assert_eq!(
+            out.contains("Panel.Go\t?\tunresolved"),
+            !saved,
+            "{body}: {out}"
+        );
+    }
+    // A new file can give an unchanged chain something to follow.
+    fs::remove_file(root.join("Inner.cs")).unwrap();
+    assert!(!refreshed(root, &["trace", "Wrap"]).0.contains("dbo.Shelf"));
+    let inner = chain("Inner", "var writer = new Writer();");
+    let out = edited(root, "Inner.cs", &inner, &["trace", "Wrap"]);
+    assert!(out.contains("dbo.Shelf"), "{out}");
+    // Adding, changing and removing the only statement of a constructor.
+    for (body, saved) in [
+        ("", false),
+        ("var writer = new Writer();", true),
+        ("var other = new Other();", false),
+    ] {
+        let out = edited(root, "Wrapper.cs", &wrapper(body), &["trace", "Wrap"]);
+        assert_eq!(out.contains("dbo.Shelf"), saved, "{body}: {out}");
+    }
+}
+
+const ORDERS: &str = r#"namespace Demo {
+    partial class Panel {
+        void Init() { this.btn.Text = "Make"; this.btn.Click += Go; }
+        void Go() {
+            var child = new Child(store);
+            var chain = new Chain();
+            var oops = new Oops("x");
+            var far = new Far();
+            var split = new Split(1);
+        }
+    }
+    class Store { public string Load() { return ""; } public string Peek() { return ""; } }
+    class Base {
+        public Base(string note) { ledger = note; }
+        public Base(string note, int copies) { ledger = copies; }
+    }
+    class Chain {
+        public Chain() : this(1) {}
+        public Chain(int count) { total = count; }
+    }
+    class Oops : Exception { public Oops(string message) : base(message) {} }
+    class Far : Remote { public Far() : base(1) {} }
+}"#;
+
+#[test]
+fn constructor_initializers_are_followed_or_reported() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let child = |init: &str| {
+        format!("namespace Demo {{ partial class Child {{ public Child(Store s){init} {{}} }} }}")
+    };
+    let remote = |name: &str, params: &str| {
+        format!("namespace Other {{ class {name} {{ public {name}({params}) {{ seen = 1; }} }} }}")
+    };
+    write(root, "Orders.cs", ORDERS);
+    // The base class is named in another part than the initializer.
+    write(
+        root,
+        "Child.Base.cs",
+        "namespace Demo { partial class Child : Base {} }",
+    );
+    write(root, "Child.cs", &child(" : base(s.Load())"));
+    write(root, "Remote.cs", &remote("Remote", "int n"));
+    let split = "namespace Demo { partial class Split { public Split(int n) : base(n) {} } }";
+    write(root, "Split.cs", split);
+    write(
+        root,
+        "Split.Base.cs",
+        "namespace Demo { partial class Split : Faraway {} }",
+    );
+    let (out, _) = ok(root, &["trace", "Make"]);
+    let from = "Demo.Child.Child";
+    let has = |out: &str, to: &str| out.contains(&format!("{from}\t{to}\tconfirmed"));
+    assert!(
+        has(&out, "Demo.Store.Load") && has(&out, "Demo.Base.Base(string)"),
+        "{out}"
+    );
+    assert!(out.contains("#002 base(s.Load())"), "{out}");
+    assert!(
+        out.contains("Demo.Chain.Chain()\tDemo.Chain.Chain(int)\tconfirmed"),
+        "{out}"
+    );
+    // A base type outside the sources adds nothing.
+    assert_eq!(unmatched_base(&out, "Demo.Oops.Oops"), 0, "{out}");
+    // A scanned type of that name exists, but it is not followed from here.
+    assert_eq!(unmatched_base(&out, "Demo.Far.Far"), 1, "{out}");
+
+    for (init, called, base) in [
+        ("", false, false),
+        (" : base(\"a\")", false, true),
+        (" : base(s.Peek(), 2)", false, true),
+        (" : base(s.Load())", true, true),
+    ] {
+        let out = edited(root, "Child.cs", &child(init), &["trace", "Make"]);
+        assert_eq!(has(&out, "Demo.Store.Load"), called, "{init}: {out}");
+        assert_eq!(
+            out.contains("Demo.Child.Child\tDemo.Base.Base("),
+            base,
+            "{init}: {out}"
+        );
+    }
+    let out = edited(
+        root,
+        "Child.cs",
+        &child(" : base(1, 2, 3)"),
+        &["trace", "Make"],
+    );
+    assert_eq!(unmatched_base(&out, from), 1, "{out}");
+
+    // Removing, adding or changing constructors elsewhere updates untouched callers.
+    for (file, name, params, stop) in [
+        ("Remote.cs", "Unrelated", "int n", "Demo.Far.Far"),
+        ("Remote.cs", "Remote", "int n", "Demo.Far.Far"),
+        ("Extra.cs", "Exception", "string m", "Demo.Oops.Oops"),
+        ("Extra.cs", "Unrelated", "string m", "Demo.Oops.Oops"),
+        ("Extra.cs", "Faraway", "int n", "Demo.Split.Split"),
+        ("Extra.cs", "Unrelated", "int n", "Demo.Split.Split"),
+    ] {
+        let out = edited(root, file, &remote(name, params), &["trace", "Make"]);
+        assert_eq!(
+            unmatched_base(&out, stop),
+            usize::from(name != "Unrelated"),
+            "{name}: {out}"
+        );
+    }
+    write(root, "Extra.cs", &remote("Exception", "string m"));
+    refreshed(root, &["trace", "Make"]);
+    fs::remove_file(root.join("Extra.cs")).unwrap();
+    let (out, _) = refreshed(root, &["trace", "Make"]);
+    assert_eq!(unmatched_base(&out, "Demo.Oops.Oops"), 0, "{out}");
+}
+
+#[test]
+fn a_label_and_its_handler_can_be_in_different_parts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let designer = |label: &str| {
+        format!(
+            "partial class Panel {{ private Button save; private Label status; \
+             void InitializeComponent() {{ {label} this.save.Click += OnSave; }} }}"
+        )
+    };
+    let part = |method: &str, label: &str| {
+        format!("partial class Panel {{ void {method}() {{ this.save.Text = \"{label}\"; }} }}")
+    };
+    write(root, "Panel.Designer.cs", &designer(""));
+    write(
+        root,
+        "Panel.Events.cs",
+        r#"partial class Panel { void OnSave(object s, EventArgs e) { this.status.Text = "Done"; } }"#,
+    );
+    write(root, "Panel.cs", &part("Localize", "Go now"));
+    let (out, _) = ok(root, &["trace", "Go now"]);
+    assert!(out.contains("Go now\tPanel.OnSave\tconfirmed"), "{out}");
+    // Text on a status field stays a written value, not a button.
+    assert!(out.contains("status.Text"), "{out}");
+    let missing = |label: &str| !run(root, &root.join("dominomap.sqlite3"), &["trace", label]).0;
+    assert!(missing("Done"));
+
+    // The part that sorts last wins between parts that neither declare nor wire.
+    edited(root, "Panel.z.cs", &part("Later", "Zed"), &["trace", "Zed"]);
+    assert!(missing("Go now"));
+    edited(
+        root,
+        "Panel.cs",
+        &part("Localize", "Go again"),
+        &["trace", "Zed"],
+    );
+    assert!(missing("Go again"));
+    // A label in the part that declares or wires the button wins over both.
+    let declared = designer("this.save.Text = \"Store\";");
+    edited(root, "Panel.Designer.cs", &declared, &["trace", "Store"]);
+    assert!(missing("Zed"));
+    edited(
+        root,
+        "Panel.z.cs",
+        &part("Later", "Zed 2"),
+        &["trace", "Store"],
+    );
+    edited(
+        root,
+        "Panel.Designer.cs",
+        &designer(""),
+        &["trace", "Zed 2"],
+    );
+    fs::remove_file(root.join("Panel.z.cs")).unwrap();
+    refreshed(root, &["trace", "Go again"]);
+    assert!(missing("Zed 2"));
+}
+
+#[test]
+fn a_cut_off_project_file_keeps_the_last_index() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let whole = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- a > b -->\r\n\
+        <Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\r\n\
+        <PropertyGroup><Note><![CDATA[</Project> <]]></Note><Empty/></PropertyGroup>\r\n\
+        <ItemGroup><Compile Include=\"Panel.cs\" /></ItemGroup>\r\n</Project>\r\n";
+    write(root, "App.csproj", whole);
+    write(
+        root,
+        "Panel.cs",
+        r#"class Panel { void Init() { this.btn.Text = "Send"; this.btn.Click += Go; } void Go() {} }"#,
+    );
+    let (out, _) = ok(root, &["trace", "Send"]);
+    assert!(out.contains("[App.csproj] Panel.Go\tconfirmed"), "{out}");
+    let db = root.join("dominomap.sqlite3");
+    let stored = fs::read(&db).unwrap();
+    for cut in [
+        "Include=\"Pan",
+        "<ItemGroup><Comp",
+        "<ItemGroup>",
+        "<![CDATA[</Pro",
+        "</Project",
+    ] {
+        let end = whole.find(cut).unwrap() + cut.len();
+        write(root, "App.csproj", &whole[..end]);
+        let (success, _, err) = run(root, &db, &["trace", "Send"]);
+        assert!(
+            !success && err.contains("Cannot analyze App.csproj"),
+            "{cut}: {err}"
+        );
+        assert_eq!(fs::read(&db).unwrap(), stored, "{cut}");
+    }
+    write(root, "App.csproj", whole);
+    ok(root, &["trace", "Send"]);
+}

@@ -46,7 +46,9 @@ impl Facts {
     fn read(file: &str, text: &str, sql_reader: sql::Reader) -> Result<(Self, Vec<Span>)> {
         let lower = file.to_ascii_lowercase();
         if lower.ends_with(".csproj") {
-            Ok((Self::Project(project::extract(text)), vec![]))
+            let project =
+                project::extract(text).with_context(|| format!("Cannot analyze {file}"))?;
+            Ok((Self::Project(project), vec![]))
         } else if lower.ends_with(".sql") {
             let (sql, spans) = sql_reader
                 .extract(text)
@@ -87,7 +89,9 @@ impl Changed {
         match facts {
             Facts::Project(_) => self.projects = true,
             Facts::CSharp(types) => {
-                self.names.extend(method_names(types.values()));
+                self.names.extend(method_names(
+                    types.iter().map(|(name, class)| (name.as_str(), class)),
+                ));
                 for (name, class) in types {
                     self.classes.insert(short(name).into());
                     self.classes.extend(
@@ -100,7 +104,7 @@ impl Changed {
                     );
                     // Adding/removing a service also changes its contract's outgoing edge.
                     self.classes
-                        .extend(class.bases.iter().map(|b| short(b).to_owned()));
+                        .extend(class.bases.iter().map(|b| csharp::base_name(b).to_owned()));
                 }
             }
             Facts::Sql(facts) => {
@@ -131,9 +135,10 @@ impl Changed {
             || class
                 .bases
                 .iter()
-                .chain(class.channel.iter())
-                .chain(class.fields.values())
-                .any(|s| changed(s))
+                .map(|base| csharp::base_type(base))
+                .chain(class.channel.iter().map(String::as_str))
+                .chain(class.fields.values().map(String::as_str))
+                .any(changed)
             || class
                 .methods
                 .iter()
@@ -250,7 +255,8 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v4\0"),
+        "cs" => sum.update(b"evidence-v5\0"),
+        "csproj" => sum.update(b"project-v2\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v3\0"),
             sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v2\0"),
@@ -583,24 +589,37 @@ pub(crate) fn refresh(
             }
         }
     }
+    for class in classes.values_mut() {
+        class.finish_controls();
+    }
     // A partial implementation can declare the contract and its methods in
     // separate files. Changes on either side invalidate the contract binding.
     for ((_, name), class) in &classes {
         if changed.classes.contains(short(name)) {
             changed
                 .classes
-                .extend(class.bases.iter().map(|b| short(b).to_owned()));
+                .extend(class.bases.iter().map(|b| csharp::base_name(b).to_owned()));
         }
     }
     // The nearest eligible method may change in any ancestor, including when
     // a base file disappears. Invalidate all descendants of a changed type.
+    // A constructor that only constructs likewise depends on what it constructs,
+    // which decides whether it is in the graph at all.
     let mut descendants = BTreeMap::<&str, Vec<&str>>::new();
     for ((_, name), class) in &classes {
-        if let Some(base) = class.bases.first() {
-            descendants
-                .entry(short(base))
-                .or_default()
-                .push(short(name));
+        let built = class
+            .methods
+            .iter()
+            .filter(|m| m.setup)
+            .flat_map(|m| &m.calls)
+            .map(|call| call.name.as_str());
+        for used in class
+            .bases
+            .iter()
+            .map(|b| csharp::base_name(b))
+            .chain(built)
+        {
+            descendants.entry(used).or_default().push(short(name));
         }
     }
     let mut pending: Vec<_> = changed.classes.iter().cloned().collect();
