@@ -3,6 +3,9 @@ mod dynamic;
 #[cfg(test)]
 mod evaluation;
 mod relations;
+pub(crate) mod tables;
+
+use std::{collections::BTreeSet, ops::Range};
 
 use crate::search::{Kind as SearchKind, Span};
 
@@ -68,10 +71,32 @@ pub(crate) fn command_name(name: &str) -> String {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SqlFacts {
     pub tables: Vec<(String, usize)>,
+    // Only the names. What a view reads is not analyzed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<(String, usize)>,
     pub procedures: Vec<Procedure>,
     // Parts of the file that could not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
+}
+
+impl SqlFacts {
+    // The spellings that can stand for a table of this database, once each,
+    // from fixed and from recovered text.
+    pub fn table_names(&self) -> BTreeSet<&str> {
+        self.procedures
+            .iter()
+            .flat_map(|proc| {
+                proc.accesses.iter().map(|a| a.table.as_str()).chain(
+                    proc.executions
+                        .iter()
+                        .filter(|e| e.operation.is_some())
+                        .filter_map(|e| e.target.as_deref()),
+                )
+            })
+            .filter(|name| tables::scope(name) == tables::Scope::Local)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -266,6 +291,27 @@ fn object_name(tokens: &[Token], start: usize) -> Option<(String, usize)> {
     Some((name, end))
 }
 
+// A reserved word that can follow FROM or a write verb is not a table name.
+fn table_name(tokens: &[Token], start: usize) -> Option<(String, usize)> {
+    const RESERVED: &[&str] = &[
+        "AS",
+        "CASCADE",
+        "FROM",
+        "OF",
+        "ON",
+        "SET",
+        "STATISTICS",
+        "TO",
+    ];
+    if RESERVED
+        .iter()
+        .any(|reserved| word(tokens, start, reserved))
+    {
+        return None;
+    }
+    object_name(tokens, start)
+}
+
 fn batch_separator(tokens: &[Token], index: usize) -> bool {
     let line = tokens[index].line;
     if !word(tokens, index, "GO") || (index > 0 && tokens[index - 1].line == line) {
@@ -314,8 +360,25 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
                 || batch_separator(tokens, index)
                 || cases == 0
                     && [
-                        "SELECT", "UPDATE", "DELETE", "INSERT", "EXEC", "EXECUTE", "MERGE",
-                        "CREATE", "ALTER", "DECLARE", "RETURN", "BEGIN", "END", "IF", "ELSE",
+                        "SELECT",
+                        "UPDATE",
+                        "DELETE",
+                        "INSERT",
+                        "EXEC",
+                        "EXECUTE",
+                        "MERGE",
+                        "CREATE",
+                        "ALTER",
+                        "DECLARE",
+                        "RETURN",
+                        "BEGIN",
+                        "END",
+                        "IF",
+                        "ELSE",
+                        "OPEN",
+                        "FETCH",
+                        "CLOSE",
+                        "DEALLOCATE",
                     ]
                     .iter()
                     .any(|keyword| word(tokens, index, keyword))
@@ -345,7 +408,7 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
                 && (word(tokens, index, "FROM")
                     || word(tokens, index, "JOIN")
                     || in_from && punctuation(tokens, index, ','))
-                && let Some((table, end)) = object_name(tokens, index + 1)
+                && let Some((table, end)) = table_name(tokens, index + 1)
                 && !punctuation(tokens, end, '(')
             {
                 let alias = if word(tokens, end, "AS") {
@@ -418,7 +481,7 @@ fn table_accesses(tokens: &[Token], start: usize, accesses: &mut Vec<Access>) {
             _ => "",
         };
         first += usize::from(word(tokens, first, optional));
-        let Some((mut table, end)) = object_name(tokens, first) else {
+        let Some((mut table, end)) = table_name(tokens, first) else {
             return;
         };
         if word(tokens, first, "TOP") {
@@ -465,6 +528,79 @@ fn table_accesses(tokens: &[Token], start: usize, accesses: &mut Vec<Access>) {
     }));
 }
 
+// Common table expression names, each with the tokens of the statement that
+// can use it.
+fn common_tables(tokens: &[Token]) -> Vec<(Range<usize>, &str)> {
+    let mut found = Vec::new();
+    for start in 0..tokens.len() {
+        if !word(tokens, start, "WITH") {
+            continue;
+        }
+        let mut next = start + 1;
+        let mut names = Vec::new();
+        while let Some(name) = name_part_at(tokens, next) {
+            let mut i = next + 1;
+            if punctuation(tokens, i, '(') {
+                i = dynamic::after_parens(tokens, i);
+            }
+            if !word(tokens, i, "AS") || !punctuation(tokens, i + 1, '(') {
+                break;
+            }
+            names.push(name);
+            i = dynamic::after_parens(tokens, i + 1);
+            if !punctuation(tokens, i, ',') {
+                break;
+            }
+            next = i + 1;
+        }
+        if !names.is_empty() {
+            let end = dynamic::statement_end(tokens, start, 0);
+            found.extend(names.into_iter().map(|name| (start..end, name)));
+        }
+    }
+    found
+}
+
+// A common table expression is not a table, and its body records what it reads.
+// Returns a write through one, whose base table this reader does not follow.
+fn physical_accesses(
+    tokens: &[Token],
+    start: usize,
+    common: &[(Range<usize>, &str)],
+    accesses: &mut Vec<Access>,
+) -> Option<Access> {
+    // A MERGE action names no table of its own. A foreign key's ON UPDATE SET
+    // writes nothing.
+    if word(tokens, start, "UPDATE")
+        && word(tokens, start + 1, "SET")
+        && !(start > 0 && word(tokens, start - 1, "ON"))
+    {
+        return Some(Access {
+            table: String::new(),
+            line: tokens[start].line,
+            operation: Operation::Update,
+        });
+    }
+    let mut index = accesses.len();
+    table_accesses(tokens, start, accesses);
+    let mut unread = None;
+    while index < accesses.len() {
+        let table = &accesses[index].table;
+        if common
+            .iter()
+            .any(|(range, name)| range.contains(&start) && name.eq_ignore_ascii_case(table))
+        {
+            let access = accesses.remove(index);
+            if access.operation != Operation::Select {
+                unread = Some(access);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    unread
+}
+
 fn header_comments(source: &str, spans: &mut [Span], start: usize, end: usize) {
     let inside = spans.partition_point(|span| span.start < start);
     let mut boundary = start;
@@ -498,6 +634,7 @@ pub(crate) fn extract_with_spans(source: &str) -> (SqlFacts, Vec<Span>) {
     let tokens = tokenize(source, Some(&mut spans));
     let mut facts = SqlFacts::default();
     let mut procedure = None::<usize>;
+    let common = common_tables(&tokens);
     let mut i = 0;
     while i < tokens.len() {
         let start = i;
@@ -545,11 +682,26 @@ pub(crate) fn extract_with_spans(source: &str) -> (SqlFacts, Vec<Span>) {
                 && word(&tokens, kind, "TABLE")
                 && let Some((name, end)) = object_name(&tokens, kind + 1)
             {
-                facts.tables.push((name, line));
+                // Brackets let a temporary name through the word check.
+                if tables::scope(&name) != tables::Scope::Temporary {
+                    facts.tables.push((name, line));
+                }
+                i = end;
+            } else if word(&tokens, kind, "VIEW")
+                && let Some((name, end)) = object_name(&tokens, kind + 1)
+            {
+                procedure = None;
+                facts.views.push((name, line));
                 i = end;
             }
         } else if let Some(index) = procedure {
-            table_accesses(&tokens, start, &mut facts.procedures[index].accesses);
+            let proc = &mut facts.procedures[index];
+            if let Some(write) = physical_accesses(&tokens, start, &common, &mut proc.accesses) {
+                proc.gaps.push(Gap {
+                    line: write.line,
+                    reason: "Cannot resolve the write target to a single table".into(),
+                });
+            }
         }
     }
     (facts, spans)

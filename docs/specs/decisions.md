@@ -2,6 +2,12 @@
 
 These choices guide the initial design. The [overview](overview.md) defines the scope.
 
+## Show tables that no file defines
+- **Decided** by the owner on 2027-01-01.
+- **Why** Sources often hold procedures without `CREATE TABLE` files, and requiring definition files would leave missing tables unfindable. Views are named separately because their definition exists.
+- **Results** Take names only from SQL that names the table directly, infer every link to an undefined table and say that its definition is missing. Show a view as a view whose content is not analyzed.
+- **Rule** [Tables without a definition and views](overview.md#tables-without-a-definition-and-views).
+
 ## Keep what can be read from a damaged SQL file
 - **Decided** by the owner on 2027-01-01.
 - **Why** A procedure in a damaged file could disappear from an answer without any sign. Keeping the readable parts means one damaged file does not block every query.

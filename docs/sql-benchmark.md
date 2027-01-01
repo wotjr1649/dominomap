@@ -8,15 +8,17 @@ The [recovered original](../tests/fixtures/sql-parser/original.tsv) and [new dev
 
 | Corpus | Legacy, exact | Legacy, semantic | Tree-sitter, exact | Tree-sitter, semantic |
 | --- | ---: | ---: | ---: | ---: |
-| Recovered original | 33/47 | 33/47 | 46/47 | 47/47 |
-| New set | 33/47 | 33/47 | 47/47 | 47/47 |
-| Combined | 66/94 | 66/94 | 93/94 | 94/94 |
+| Recovered original | 35/47 | 35/47 | 46/47 | 47/47 |
+| New set | 34/47 | 34/47 | 47/47 | 47/47 |
+| Combined | 69/94 | 69/94 | 93/94 | 94/94 |
+
+The legacy reader scored 66/94 when Tree-sitter became the default. It gained original 14 and 42 and new `c02` when it stopped recording common table expression names as tables.
 
 An exact score compares sets of operation, name and certainty after decoding each corpus's notation. Original rows use a two-digit ordinal, group, short ID, expected set and statement body. The ordinal is the key because short IDs repeat. The historical prefixes `R I U D E` mean SELECT, INSERT, UPDATE, DELETE and EXEC. A leading `~` marks inference and a standalone `?` means unresolved. The new set uses full operation names, a leading `?` for inference, `!` for unresolved and `-` for an empty set. Duplicated references within a single observation collapse in both sets. Separate tests check line evidence, ambiguity and cache edits.
 
 The only semantic exception is original 20. The stored expectation `R:dbo.Item.History` remains unchanged. The SQL spells the table `dbo.[Item.History]`, a schema and a single leaf containing a dot. For this case alone the semantic scorer requires the singleton `SELECT:dbo.[Item.History]`. The flattened spelling is an exact historical match but does not demonstrate the leaf boundary. No global punctuation stripping or extra target is accepted.
 
-The original reader's 33 historical successes and the 33 legacy successes in the new set are checked by membership, not by totals. Tree-sitter retained all 66. It also retained all 47 previously correct results of the new reader on the new set. Original 39 reads `sales.Red` and writes `sales.Blue` despite alias reuse. Original 42 reads `sales.A` and `sales.B` without treating CTE `q` as a table. Those two failures belonged to an earlier comparison extractor. The legacy reader already passes 39. The Tree-sitter reader passes both.
+The original reader's 33 historical successes and the 33 legacy successes in the new set are checked by membership, not by totals. Tree-sitter retained all 66. It also retained all 47 previously correct results of the new reader on the new set. Original 39 reads `sales.Red` and writes `sales.Blue` despite alias reuse. Original 42 reads `sales.A` and `sales.B` without treating CTE `q` as a table. Those two failures belonged to an earlier comparison extractor. Both readers now pass them.
 
 ### Mismatches and causes
 
@@ -25,8 +27,8 @@ Every legacy mismatch is listed below. The only Tree-sitter exact mismatch is or
 | Legacy limitation | Original ordinals | New IDs | Observed effect |
 | --- | --- | --- | --- |
 | TOP on direct DML | 11, 12, 13 | c03, c04, c05 | The write target is missing. INSERT can retain the source read. |
-| CTE name and write scope | 14, 15, 42 | c02, c08 | The CTE alias appears as a table. Writing through it can leave an extra source read. |
-| MERGE actions | 16 | c06, c10 | The target becomes `SET`, and actual actions and the USING source are missed. |
+| Write through a CTE | 15 | c08 | The write target is unresolved. |
+| MERGE actions | 16 | c06, c10 | `UPDATE` is reported as an unresolved write. The other actions, the target and the USING source are missed. |
 | OUTPUT INTO | 17 | c07, x02, x03 | The additional destination insert is absent. |
 | Quoted dot in a name | 20 | b08 | No table reference is returned. |
 | Reconstructed TOP | 25, 43, 44 | s04 | Only an unresolved reference remains. |

@@ -37,8 +37,10 @@ pub(crate) enum Update {
     },
     Sql {
         graph: Graph,
+        // Zero marks a node that the database does not have yet.
         ids: Vec<usize>,
         removed: Vec<usize>,
+        renamed: Vec<(usize, String)>,
     },
 }
 
@@ -108,21 +110,27 @@ impl Changed {
                 }
             }
             Facts::Sql(facts) => {
+                // Writing or dropping a reference can add, rename or remove a
+                // table without a definition, which moves other references.
                 for name in facts
                     .tables
                     .iter()
-                    .map(|(name, _)| name)
-                    .chain(facts.procedures.iter().map(|proc| &proc.name))
+                    .chain(&facts.views)
+                    .map(|(name, _)| name.as_str())
+                    .chain(facts.procedures.iter().map(|proc| proc.name.as_str()))
+                    .chain(facts.table_names())
                 {
-                    self.sql.insert(name.to_ascii_lowercase());
                     self.sql.insert(sql::short_name(name).to_ascii_lowercase());
                 }
             }
         }
     }
 
+    // A reference can move when anything with its last part changes, whatever
+    // schema either side wrote.
     pub fn sql(&self, name: &str) -> bool {
-        self.sql.contains(&name.to_ascii_lowercase())
+        self.sql
+            .contains(&sql::short_name(name).to_ascii_lowercase())
     }
 
     pub fn affects(&self, name: &str, class: &csharp::Class) -> bool {
@@ -258,8 +266,8 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
         "cs" => sum.update(b"evidence-v8\0"),
         "csproj" => sum.update(b"project-v2\0"),
         "sql" => match sql_reader {
-            sql::Reader::Legacy => sum.update(b"dynamic-v3\0"),
-            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v4\0"),
+            sql::Reader::Legacy => sum.update(b"dynamic-v4\0"),
+            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v5\0"),
         },
         _ => {}
     }
@@ -277,6 +285,7 @@ struct ContentQueries<'db> {
     insert: rusqlite::Statement<'db>,
     spans: rusqlite::Statement<'db>,
     unread: rusqlite::Statement<'db>,
+    tables: rusqlite::Statement<'db>,
 }
 
 fn index_file(
@@ -311,12 +320,19 @@ fn index_file(
             serde_json::to_vec(&facts)?,
             serde_json::to_vec(&spans)?
         ])?;
-        if let Facts::Sql(sql) = &facts
-            && !sql.gaps.is_empty()
-        {
-            queries
-                .unread
-                .execute(params![hash, serde_json::to_vec(&sql.gaps)?])?;
+        if let Facts::Sql(sql) = &facts {
+            if !sql.gaps.is_empty() {
+                queries
+                    .unread
+                    .execute(params![hash, serde_json::to_vec(&sql.gaps)?])?;
+            }
+            // A partial refresh needs every spelling without reading every file.
+            let names = sql.table_names();
+            if !names.is_empty() {
+                queries
+                    .tables
+                    .execute(params![hash, serde_json::to_vec(&names)?])?;
+            }
         }
         spans
     } else if searching {
@@ -395,6 +411,7 @@ pub(crate) fn refresh(
         insert: db.prepare("INSERT INTO contents(hash,facts,spans) VALUES(?,?,?)")?,
         spans: db.prepare("SELECT spans FROM contents WHERE hash=?")?,
         unread: db.prepare("INSERT INTO sql_unread(hash,gaps) VALUES(?,?)")?,
+        tables: db.prepare("INSERT INTO sql_tables(hash,names) VALUES(?,?)")?,
     };
     let mut save = db.prepare(
         "INSERT INTO files(path,hash) VALUES(?,?)
@@ -517,12 +534,7 @@ pub(crate) fn refresh(
             &scan.projects,
         )?
     } else if sql_count == previous.len() && previous.len() - deleted.len() < files.len() {
-        let edited = previous
-            .keys()
-            .filter(|p| !deleted.contains(*p))
-            .cloned()
-            .collect();
-        delta::sql_update(db, edited, &deleted)?
+        delta::sql_update(db, &previous, &deleted)?
     } else {
         None
     };

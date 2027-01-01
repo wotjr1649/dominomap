@@ -154,8 +154,11 @@ END;";
     );
     fs::remove_file(side).unwrap();
     let removed = compare("new3.sqlite3");
-    assert!(removed.contains("Missing table sales.Stock"));
-    assert!(!removed.contains("dbo.SaveOrder\tsales.Stock\t"));
+    assert!(removed.lines().any(|row| {
+        row.starts_with("dbo.SaveOrder\tsales.Stock\tinferred\t")
+            && row.contains("table definition not found")
+    }));
+    assert!(!removed.contains("dbo.SaveOrder\tsales.Stock\tconfirmed"));
 }
 
 #[test]

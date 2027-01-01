@@ -128,7 +128,11 @@ fn declarations(
         for declaration in children(batch).flat_map(children) {
             if !matches!(
                 declaration.kind(),
-                "create_table" | "create_procedure" | "alter_procedure"
+                "create_table"
+                    | "create_view"
+                    | "alter_view"
+                    | "create_procedure"
+                    | "alter_procedure"
             ) {
                 continue;
             }
@@ -142,6 +146,10 @@ fn declarations(
             if declaration.kind() == "create_table" {
                 // A damaged column list still names the table.
                 facts.tables.push((name, line));
+                continue;
+            }
+            if matches!(declaration.kind(), "create_view" | "alter_view") {
+                facts.views.push((name, line));
                 continue;
             }
             let mut proc = Procedure {

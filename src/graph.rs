@@ -4,7 +4,10 @@ use crate::{
     csharp::{Call, Class, Method, RowState, base_name, base_type},
     index::Changed,
     project::Projects,
-    sql::{Operation, SqlFacts},
+    sql::{
+        Operation, SqlFacts,
+        tables::{self, Scope},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -1059,34 +1062,92 @@ impl Graph {
         reason: &str,
         inferred: bool,
     ) {
-        let ids = targets.candidates(kind, name);
-        if ids.is_empty() {
-            self.stop(from, site, &format!("Missing {kind} {name} | {reason}"));
+        let mut ids = targets.candidates(kind, name).to_vec();
+        let scope = if kind == "table" {
+            tables::scope(name)
+        } else {
+            Scope::Local
+        };
+        let mut schema_assumed = false;
+        match scope {
+            // A temporary table lives only while the procedure runs.
+            Scope::Temporary => return,
+            // Only a definition can answer to these names.
+            Scope::System | Scope::Foreign => ids.retain(|&id| self.nodes[id].kind != "undefined"),
+            Scope::Local => {}
         }
+        if kind == "table"
+            && ids.is_empty()
+            && let Some(short) = tables::without_dbo(name)
+        {
+            ids = targets
+                .candidates(kind, short)
+                .iter()
+                .copied()
+                .filter(|&id| self.nodes[id].name.eq_ignore_ascii_case(short))
+                .collect();
+            schema_assumed = !ids.is_empty();
+        }
+        if ids.is_empty() {
+            let gap = match scope {
+                Scope::System => format!("System catalog object {name}"),
+                Scope::Foreign => format!("Table in another database or server: {name}"),
+                _ => format!("Missing {kind} {name}"),
+            };
+            self.stop(from, site, &format!("{gap} | {reason}"));
+        }
+        let several = ids.len() > 1;
         for to in ids {
-            self.link(
-                from,
-                *to,
-                site,
-                reason,
-                Flow::Reset,
-                inferred || ids.len() > 1,
-            );
+            let mut detail = reason.to_owned();
+            match self.nodes[to].kind {
+                "undefined" => detail.push_str(" | table definition not found"),
+                "view" => detail.push_str(" | view content not analyzed"),
+                _ => {}
+            }
+            let guessed = several || schema_assumed || self.nodes[to].kind == "undefined";
+            self.link(from, to, site, &detail, Flow::Reset, inferred || guessed);
         }
     }
 
     fn sql_objects(&mut self, files: &[(&str, &SqlFacts)], changed: &Changed) -> SqlTargets {
         let mut targets = SqlTargets::default();
+        let mut defined = HashSet::new();
+        // ALTER VIEW restates a view. One node stands for every statement of a
+        // name, at the first of them by file and line.
+        let mut views = BTreeMap::new();
         for (file, sql) in files {
-            for (name, line) in &sql.tables {
-                let id = self.node(
-                    "table",
-                    name.clone(),
-                    Site::new(file, *line),
-                    changed.sql(name),
-                );
-                targets.insert("table", name, id);
+            for (name, line) in &sql.views {
+                let found = (*file, *line, name.as_str());
+                let first = views.entry(name.to_ascii_lowercase()).or_insert(found);
+                *first = found.min(*first);
             }
+        }
+        let tables = files.iter().flat_map(|(file, sql)| {
+            let found = sql.tables.iter();
+            found.map(move |(name, line)| ("table", (*file, *line, name.as_str())))
+        });
+        for (kind, (file, line, name)) in
+            tables.chain(views.into_values().map(|view| ("view", view)))
+        {
+            let id = self.node(
+                kind,
+                name.to_owned(),
+                Site::new(file, line),
+                changed.sql(name),
+            );
+            targets.insert("table", name, id);
+            defined.insert(name.to_ascii_lowercase());
+        }
+        // No file defines these, so no file and line identifies their nodes.
+        let references = files.iter().flat_map(|(_, sql)| sql.table_names());
+        for name in tables::undefined(&defined, references).into_values() {
+            let id = self.node(
+                "undefined",
+                name.to_owned(),
+                Site::new("", 0),
+                changed.sql(name),
+            );
+            targets.insert("table", name, id);
         }
         // A caller can be declared before a callee, including in another file.
         let mut definitions = Vec::new();

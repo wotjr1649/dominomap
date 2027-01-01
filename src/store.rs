@@ -32,6 +32,8 @@ pub(crate) enum Rows {
 
 pub(crate) struct Answer {
     pub rows: Rows,
+    // Tables without a definition on the reported paths.
+    pub undefined: usize,
     pub excluded: Vec<(String, &'static str)>,
     pub unread: Vec<(String, Gap)>,
 }
@@ -95,7 +97,11 @@ fn prepare(db: &Connection, new: bool, root: &str) -> Result<bool> {
         "CREATE TABLE IF NOT EXISTS sql_unread (
              hash BLOB PRIMARY KEY REFERENCES contents(hash) ON DELETE CASCADE,
              gaps BLOB NOT NULL
-         )",
+         );
+         CREATE TABLE IF NOT EXISTS sql_tables (
+             hash BLOB PRIMARY KEY REFERENCES contents(hash) ON DELETE CASCADE,
+             names BLOB NOT NULL
+         ) WITHOUT ROWID",
     )?;
     let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == 0 {
@@ -193,21 +199,38 @@ pub(crate) fn query(
             } => sync(&tx, &graph, Some(&files), sql_ids)?,
             Update::Sql {
                 graph,
-                ids,
+                mut ids,
                 removed,
+                renamed,
             } => {
+                // Add before removing, so that no row ID is reused.
+                let mut insert =
+                    tx.prepare("INSERT INTO nodes(kind,name,file,line) VALUES(?,?,?,?)")?;
+                for (n, id) in graph.nodes.iter().zip(&mut ids) {
+                    if *id == 0 {
+                        *id = insert
+                            .insert(params![n.kind, n.name, n.site.file, n.site.line])?
+                            .try_into()?;
+                    }
+                }
+                for (id, name) in renamed {
+                    tx.execute("UPDATE nodes SET name=?2 WHERE id=?1", params![id, name])?;
+                }
                 remove_nodes(&tx, removed)?;
                 sync_edges(&tx, &graph, &ids)?;
             }
         }
     }
+    let mut undefined = 0;
     let rows = if let Some(search) = scan.search {
         let hits = search.finish(&tx, &scan.projects)?;
         (!hits.is_empty()).then_some(Rows::Matches(hits))
+    } else if let Some(id) = lookup(&tx, direction, term, at)? {
+        let (steps, tables) = walk(&tx, direction, id)?;
+        undefined = tables;
+        Some(Rows::Paths(steps))
     } else {
-        lookup(&tx, direction, term, at)?
-            .map(|id| walk(&tx, direction, id).map(Rows::Paths))
-            .transpose()?
+        None
     };
     let unread = unread(&tx)?;
     // A valid refresh can remove the very button/table being queried. The
@@ -232,6 +255,7 @@ pub(crate) fn query(
     }
     Ok(Answer {
         rows,
+        undefined,
         excluded: scan.excluded,
         unread,
     })
@@ -255,8 +279,16 @@ fn lookup(
 ) -> Result<Option<usize>> {
     let kind = direction.kind();
     let key = compact(term);
-    let mut stmt = db.prepare("SELECT id,name,file,line FROM nodes WHERE kind=?")?;
-    let mut nodes = stmt.query([kind])?;
+    // A view and a table without a definition answer to a table name too.
+    let kinds = if direction == Direction::Impact {
+        "'table','view','undefined'"
+    } else {
+        "'button'"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,name,file,line FROM nodes WHERE kind IN ({kinds})"
+    ))?;
+    let mut nodes = stmt.query([])?;
     let mut found = None;
     while let Some(row) = nodes.next()? {
         let name: String = row.get(1)?;
@@ -280,7 +312,7 @@ fn lookup(
             }
             ensure!(
                 found.is_none(),
-                "ambiguous {kind}: {term}. Use find --details and select a location with --at FILE:LINE."
+                "ambiguous {kind}: {term}. Use find --details and select a location with --at FILE:LINE, or give a table with its schema."
             );
             found = Some(row.get(0)?);
         }
@@ -446,9 +478,10 @@ fn suppliers(db: &Connection, id: usize, required: RowState) -> Result<(bool, bo
     Ok((known, unknown))
 }
 
-fn walk(connection: &Connection, direction: Direction, root: usize) -> Result<Vec<Step>> {
+// The steps from `root`, and how many tables without a definition they reach.
+fn walk(connection: &Connection, direction: Direction, root: usize) -> Result<(Vec<Step>, usize)> {
     let trace = direction == Direction::Trace;
-    let end_kind = if trace { "table" } else { "button" };
+    let mut undefined = HashSet::new();
     let mut frontier = VecDeque::from([(root, None)]);
     let mut visited = HashSet::new();
     let mut emitted = HashSet::new();
@@ -479,6 +512,9 @@ fn walk(connection: &Connection, direction: Direction, root: usize) -> Result<Ve
                 },
             ))
         })?;
+        if kind == "undefined" {
+            undefined.insert(id);
+        }
         let mut rows = links.query([id])?;
         let mut matched = false;
         while let Some(row) = rows.next()? {
@@ -546,8 +582,16 @@ fn walk(connection: &Connection, direction: Direction, root: usize) -> Result<Ve
                 confidence,
             });
         }
-        if !matched && kind != end_kind && kind != "evidence" {
+        let end = if trace {
+            matches!(kind.as_str(), "table" | "view" | "undefined")
+        } else {
+            kind == "button"
+        };
+        if !matched && !end && kind != "evidence" {
             let reason = match (trace, kind.as_str()) {
+                (false, "view") => {
+                    "No matching upstream reference found in the scanned sources | view content not analyzed"
+                }
                 (false, _) => "No matching upstream reference found in the scanned sources",
                 (true, "procedure") => "No table access or procedure call found in this procedure",
                 _ => "No matching outgoing call or row command found in the scanned sources",
@@ -561,13 +605,68 @@ fn walk(connection: &Connection, direction: Direction, root: usize) -> Result<Ve
             });
         }
     }
-    Ok(steps)
+    Ok((steps, undefined.len()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::{Edge, Node};
+
+    // Both kinds of refresh give the same rows, so only the update itself
+    // shows that an edit did not compare the whole graph.
+    #[test]
+    fn an_ordinary_sql_edit_stays_partial() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("sources");
+        fs::create_dir(&root)?;
+        fs::write(
+            root.join("Keep.sql"),
+            "CREATE PROC dbo.Keep AS SELECT id FROM Orders;",
+        )?;
+        fs::write(root.join("Edit.sql"), "CREATE PROC dbo.Edit AS SELECT 1;")?;
+        let db = dir.path().join("map.sqlite3");
+        let read = || {
+            let (scope, reader) = (Scope::default(), Reader::default());
+            query(
+                &db,
+                &root,
+                Direction::Impact,
+                "Orders",
+                &scope,
+                None,
+                reader,
+            )
+        };
+        read()?;
+        // Add a table, move an unchanged reference to a schema and back, and
+        // drop the last reference.
+        for body in [
+            "SELECT id FROM New;",
+            "SELECT id FROM sales.Orders;",
+            "SELECT id FROM Orders;",
+            "SELECT 1;",
+        ] {
+            fs::write(
+                root.join("Edit.sql"),
+                format!("CREATE PROC dbo.Edit AS {body}"),
+            )?;
+            let mut connection = Connection::open(&db)?;
+            let transaction = connection.transaction()?;
+            let update = index::refresh(
+                &transaction,
+                &fs::canonicalize(&root)?,
+                false,
+                &Scope::default(),
+                &mut Scan::default(),
+            )?;
+            assert!(matches!(update, Some(Update::Sql { .. })), "{body}");
+            drop(transaction);
+            drop(connection);
+            read()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn persists_the_same_evidence_for_both_directions() -> Result<()> {
@@ -612,12 +711,12 @@ mod tests {
         prepare(&connection, true, "test")?;
         sync(&connection, &graph, None, Vec::new())?;
         let button = lookup(&connection, Direction::Trace, "Save", None)?.unwrap();
-        let trace = walk(&connection, Direction::Trace, button)?;
+        let (trace, _) = walk(&connection, Direction::Trace, button)?;
         assert_eq!(trace[0].to.as_deref(), Some("dbo.Item"));
         drop(connection);
         let connection = Connection::open(&db)?;
         let table = lookup(&connection, Direction::Impact, "item", None)?.unwrap();
-        let impact = walk(&connection, Direction::Impact, table)?;
+        let (impact, _) = walk(&connection, Direction::Impact, table)?;
         assert_eq!(impact[0].to.as_deref(), Some("Save"));
         assert_eq!(impact[0].evidence.file, trace[0].evidence.file);
         assert_eq!(impact[0].evidence.line, trace[0].evidence.line);

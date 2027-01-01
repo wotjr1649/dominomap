@@ -160,7 +160,9 @@ fn sql_edits_and_deletions_match_fresh_builds_for_shared_and_missing_targets() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert!(compare().contains("Missing table dbo.Lots"));
+    let missing = compare();
+    let link = edge(&missing, "dbo.LookupStock", "dbo.Lots", "inferred");
+    assert!(link[3].contains("table definition not found"), "{missing}");
     // An added name in an existing file must wake up an unresolved caller.
     fs::write(&right, table.replace("Bins", "Lots")).unwrap();
     edge(&compare(), "dbo.LookupStock", "dbo.Lots", "confirmed");

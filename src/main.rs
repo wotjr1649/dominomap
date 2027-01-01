@@ -122,6 +122,9 @@ fn report(answer: Answer, details: bool, scope: &Scope) {
                 count("inferred"),
                 count("unresolved")
             );
+            if answer.undefined > 0 {
+                print!(" | tables without definition {}", answer.undefined);
+            }
             for step in steps {
                 projects.extend(project_name(&step.from));
                 projects.extend(step.to.as_deref().and_then(project_name));

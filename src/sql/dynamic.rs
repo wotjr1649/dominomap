@@ -2,7 +2,10 @@
 //! Fragments, including literal values, are discarded before indexing.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Execution, Kind, Token, object_name, punctuation, table_accesses, tokens, word};
+use super::{
+    Execution, Kind, Token, common_tables, object_name, physical_accesses, punctuation, tokens,
+    word,
+};
 
 // A placeholder is part of its enclosing identifier. In particular a suffix
 // supplied at runtime must not leave a plausible but incomplete table name.
@@ -57,7 +60,7 @@ fn variable(t: &[Token], i: usize) -> Option<String> {
     }
 }
 
-fn after_parens(t: &[Token], open: usize) -> usize {
+pub(super) fn after_parens(t: &[Token], open: usize) -> usize {
     let mut depth = 0;
     for i in open..t.len() {
         if punctuation(t, i, '(') {
@@ -374,10 +377,16 @@ fn run(
 
 fn legacy_batch(_: usize, text: &Text, site: Execution, out: &mut Vec<Execution>) {
     let sql = tokens(&text.sql);
+    let common = common_tables(&sql);
     let mut accesses = Vec::new();
     let before = out.len();
     for k in 0..sql.len() {
-        table_accesses(&sql, k, &mut accesses);
+        if let Some(write) = physical_accesses(&sql, k, &common, &mut accesses) {
+            out.push(Execution {
+                operation: Some(write.operation),
+                ..site.clone()
+            });
+        }
         if execute(&sql, k) {
             let mut callee = site.clone();
             let mut first = k + 1;
@@ -449,7 +458,7 @@ fn if_statement(t: &[Token], i: usize) -> bool {
     word(t, i, "IF") && !(word(t, i + 1, "EXISTS") && !punctuation(t, i + 2, '('))
 }
 
-fn statement_end(t: &[Token], start: usize, depth: usize) -> usize {
+pub(super) fn statement_end(t: &[Token], start: usize, depth: usize) -> usize {
     if start >= t.len() || depth > 24 {
         return t.len();
     }

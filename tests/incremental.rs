@@ -178,7 +178,13 @@ fn deleting_the_search_target_commits_but_parse_failure_rolls_back() {
     fs::write(&service, original).unwrap();
     assert_eq!(sample.trace(&db), initial);
 
+    // SQL still names the table after its definition goes.
     fs::remove_file(sample.root.join("Orders.sql")).unwrap();
+    let undefined = sample.query(&db, "impact", "Orders");
+    assert!(undefined.status.success());
+    assert!(String::from_utf8_lossy(&undefined.stdout).contains("table definition not found"));
+    // The last reference takes the target with it.
+    fs::remove_file(sample.root.join("SaveOrder.sql")).unwrap();
     let missing = sample.query(&db, "impact", "Orders");
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
@@ -186,7 +192,8 @@ fn deleting_the_search_target_commits_but_parse_failure_rolls_back() {
     assert_eq!(
         connection
             .query_row(
-                "SELECT count(*) FROM nodes WHERE kind='table' AND name='dbo.Orders'",
+                "SELECT count(*) FROM nodes
+                 WHERE kind IN ('table','undefined') AND name='dbo.Orders'",
                 [],
                 |row| row.get::<_, i64>(0)
             )

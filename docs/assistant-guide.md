@@ -12,4 +12,6 @@ Use search matches to locate code. A comment alone cannot establish a call. Chec
 
 Before answering, check other callers, branch conditions, early exits, arguments and the actual read or write targets. Distinguish screen updates and notifications from stored changes. Cite the supporting locations and separate confirmed links, inferred candidates and unresolved steps.
 
+A table marked `table definition not found` is known only from the SQL that names it, so a misspelled name or a synonym looks like a table. A view's content is not analyzed, and neither are triggers. `impact` on a table can therefore miss callers that use it through them.
+
 State what was excluded or unreadable, including any `unread SQL parts` in the summary. Those files can hide callers, tables or writes. A missing caller does not prove the code is unused. Treat deployment-list entries as separate evidence. Source analysis cannot establish which branch ran or whether a notification arrived.
