@@ -123,6 +123,7 @@ fn declarations(
     errors(tree.root_node(), &mut damaged);
     let payloads = tree_check::dynamic_sql(tree, source.as_bytes());
     let first = facts.procedures.len();
+    let mut literals = Vec::new();
     for batch in children(tree.root_node()).filter(|n| n.kind() == "batch") {
         for declaration in children(batch).flat_map(children) {
             if !matches!(
@@ -150,7 +151,7 @@ fn declarations(
             };
             if let Some(body) = declaration.child_by_field_name("body") {
                 header_comments(source, spans, declaration.start_byte(), body.start_byte());
-                analyze(parser, source, body, &payloads, 0, &mut proc);
+                analyze(parser, source, body, &payloads, 0, &mut proc, &mut literals);
             } else {
                 proc.gaps.push(Gap {
                     line,
@@ -168,6 +169,10 @@ fn declarations(
                 push_gap(&mut proc.gaps, gap.clone());
             }
         }
+        push_gap(&mut facts.gaps, gap);
+    }
+    // A line already unread is not counted again.
+    for gap in literals {
         push_gap(&mut facts.gaps, gap);
     }
 }
@@ -311,6 +316,8 @@ fn analyze(
     payloads: &[DynamicSql],
     depth: usize,
     proc: &mut Procedure,
+    // Damaged SQL found inside literals, at lines of `src`.
+    damaged: &mut Vec<Gap>,
 ) {
     let mut statements = Statements::default();
     statements.visit(src, body, proc);
@@ -389,6 +396,7 @@ fn analyze(
             return;
         };
         let mut nested = Procedure::default();
+        let mut unread = Vec::new();
         let inner = tree_check::dynamic_sql(&tree, batch.as_bytes());
         analyze(
             parser,
@@ -397,7 +405,14 @@ fn analyze(
             &inner,
             depth + 1,
             &mut nested,
+            &mut unread,
         );
+        // A runtime fragment can make sound SQL look damaged here.
+        if !sql.contains(dynamic::UNKNOWN) {
+            let mut found = Vec::new();
+            errors(tree.root_node(), &mut found);
+            unread.extend(found.into_iter().map(|node| syntax_gap(batch, node)));
+        }
         if nested.gaps.is_empty()
             && let Some(problem) = first_error(tree.root_node())
         {
@@ -442,12 +457,12 @@ fn analyze(
         if out.len() == before && nested.gaps.is_empty() {
             out.push(site.clone());
         }
-        for gap in nested.gaps {
-            gaps.push(Gap {
-                line: original(gap.line),
-                reason: format!("Dynamic SQL at line {} | {}", site.line, gap.reason),
-            });
-        }
+        let outer = |gap: Gap| Gap {
+            line: original(gap.line),
+            reason: format!("Dynamic SQL at line {} | {}", site.line, gap.reason),
+        };
+        gaps.extend(nested.gaps.into_iter().map(outer));
+        damaged.extend(unread.into_iter().map(outer));
     });
     proc.executions.extend(runs);
     // Each state that reaches an execution reads the batch again.

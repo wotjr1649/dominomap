@@ -47,8 +47,8 @@ fn declared(name: &str, control: &Control, fields: &BTreeMap<String, String>) ->
     !control.clicks.is_empty()
         || fields
             .get(name)
-            // `Button?` is still a button.
-            .map(|ty| ty.trim_end_matches('?'))
+            // `Button?` and `Button ?` are still buttons.
+            .map(|ty| ty.trim_end_matches('?').trim_end())
             .is_some_and(|ty| ty.ends_with("Button") || ty.ends_with("ButtonItem"))
 }
 
@@ -336,12 +336,16 @@ fn body_of(node: Node<'_>) -> Option<Node<'_>> {
         .or_else(|| child(node, "block"))
 }
 
+// The local functions that a block or switch body declares for itself.
 fn local_functions(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
-    if node.kind() == "local_function_statement" {
-        names.insert(field(node, "name", source).into());
-    }
     for part in children(node) {
-        local_functions(part, source, names);
+        match part.kind() {
+            "local_function_statement" => {
+                names.insert(field(part, "name", source).into());
+            }
+            "switch_section" | "labeled_statement" => local_functions(part, source, names),
+            _ => {}
+        }
     }
 }
 
@@ -458,6 +462,7 @@ struct Callee<'s, 't> {
 struct Body<'s, 'c> {
     file: &'s str,
     source: &'s str,
+    blocks: &'c guards::Blocks,
     class: &'c mut Class,
     locals: BTreeMap<String, Local>,
     calls: Vec<Call>,
@@ -501,7 +506,7 @@ impl Body<'_, '_> {
         if self.deferred {
             parts.push("inside a lambda or local function".into());
         }
-        parts.extend(guards::conditions(node, self.source));
+        parts.extend(guards::conditions(node, self.source, self.blocks));
         parts.join(" | ")
     }
 
@@ -673,6 +678,7 @@ impl Body<'_, '_> {
         let mut walk = Body {
             file: self.file,
             source: self.source,
+            blocks: self.blocks,
             class: &mut *self.class,
             locals: self.locals.clone(),
             calls: Vec::new(),
@@ -771,6 +777,27 @@ impl Body<'_, '_> {
             },
             arguments,
         );
+    }
+
+    // Without an initializer, an instance constructor runs `base()` first. Another
+    // part of a partial class can name the base.
+    fn implicit_base(&mut self, node: Node<'_>) {
+        let context = self.context(node, "base() without an initializer".into());
+        self.calls.push(Call {
+            context,
+            construction: true,
+            deferred: false,
+            receiver: "base".into(),
+            local_type: None,
+            name: "base".into(),
+            arity: 0,
+            first_argument: None,
+            arg_types: Vec::new(),
+            state: None,
+            forwards: false,
+            site: Site::new(self.file, node.start_position().row + 1),
+            arg_fields: Vec::new(),
+        });
     }
 
     // `base(...)` and `this(...)` run before the body, after their arguments.
@@ -937,13 +964,17 @@ impl Body<'_, '_> {
         let src = self.source;
         let site = || Site::new(file, node.start_position().row + 1);
         match node.kind() {
-            "block" => {
+            "block" | "switch_body" => {
                 let outer: Vec<_> = self.locals.keys().cloned().collect();
-                for statement in children(node) {
-                    self.visit(statement);
+                // A local function hides a method in this scope, also above it.
+                let hidden = self.local_functions.clone();
+                local_functions(node, src, &mut self.local_functions);
+                for part in children(node) {
+                    self.visit(part);
                 }
                 self.locals
                     .retain(|name, _| outer.binary_search(name).is_ok());
+                self.local_functions = hidden;
                 return;
             }
             "variable_declaration" => {
@@ -1108,7 +1139,13 @@ impl Body<'_, '_> {
     }
 }
 
-fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
+fn read_class(
+    node: Node<'_>,
+    file: &str,
+    source: &str,
+    blocks: &guards::Blocks,
+    class: &mut Class,
+) {
     class.contract |=
         node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
     class.partial |= children(node).any(|n| n.kind() == "modifier" && text(n, source) == "partial");
@@ -1161,6 +1198,7 @@ fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
         let mut walk = Body {
             file,
             source,
+            blocks,
             class,
             locals,
             calls: Vec::new(),
@@ -1171,9 +1209,13 @@ fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
         };
         if let Some(initializer) = child(member, "constructor_initializer") {
             walk.initializer(initializer, field(member, "name", source));
+        } else if member.kind() == "constructor_declaration"
+            && (walk.class.partial || !walk.class.bases.is_empty())
+            && !children(member).any(|n| n.kind() == "modifier" && text(n, source) == "static")
+        {
+            walk.implicit_base(member);
         }
         if let Some(body) = member.child_by_field_name("body") {
-            local_functions(body, source, &mut walk.local_functions);
             walk.visit(body);
         }
         let method = member.kind() == "method_declaration";
@@ -1206,7 +1248,14 @@ fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
     }
 }
 
-fn declarations(node: Node<'_>, ns: &str, file: &str, source: &str, types: &mut Types) {
+fn declarations(
+    node: Node<'_>,
+    ns: &str,
+    file: &str,
+    source: &str,
+    blocks: &guards::Blocks,
+    types: &mut Types,
+) {
     let mut ns = ns.to_owned();
     for decl in children(node) {
         let name = field(decl, "name", source);
@@ -1217,16 +1266,17 @@ fn declarations(node: Node<'_>, ns: &str, file: &str, source: &str, types: &mut 
         };
         match decl.kind() {
             "class_declaration" | "interface_declaration" => {
-                read_class(decl, file, source, types.entry(qualified).or_default());
+                let class = types.entry(qualified).or_default();
+                read_class(decl, file, source, blocks, class);
             }
             "namespace_declaration" => {
                 if let Some(body) = decl.child_by_field_name("body") {
-                    declarations(body, &qualified, file, source, types);
+                    declarations(body, &qualified, file, source, blocks, types);
                 }
             }
             "file_scoped_namespace_declaration" => {
                 ns = qualified;
-                declarations(decl, &ns, file, source, types);
+                declarations(decl, &ns, file, source, blocks, types);
             }
             _ => {}
         }
@@ -1240,7 +1290,8 @@ pub(crate) fn extract(file: &str, source: &str, types: &mut Types) -> Result<Vec
         .parse(source, None)
         .ok_or_else(|| anyhow::anyhow!("Cannot parse {file}"))?;
     ensure!(!tree.root_node().has_error(), "C# syntax error in {file}");
-    declarations(tree.root_node(), "", file, source, types);
+    let blocks = guards::Blocks::default();
+    declarations(tree.root_node(), "", file, source, &blocks, types);
     // A class that is not partial is complete here, so only the text of its
     // buttons is stored. A partial class is filtered again after its parts are
     // merged.
@@ -1311,6 +1362,75 @@ mod tests {
             check.arg_types,
             ["int", "string", "bool", "Parcel", "Customer"].map(|ty| Some(ty.to_owned()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn local_functions_are_scoped_and_only_unchained_instance_constructors_call_base() -> Result<()>
+    {
+        let mut types = Types::new();
+        extract(
+            "Form.cs",
+            r#"
+            class Sheet : Base {
+                Sheet() {}
+                Sheet(int a) : this() {}
+                static Sheet() {}
+                void Run(int a) {
+                    switch (a) {
+                        case 1: void Step() { } break;
+                        default: Step(); break;
+                    }
+                    { Stop(); void Stop() { } }
+                    Step();
+                    Stop();
+#if DEBUG
+                    void Trace() { }
+#endif
+                    Trace();
+                }
+            }
+            class Plain { Plain() {} }
+        "#,
+            &mut types,
+        )?;
+        let calls: Vec<Vec<_>> = types["Sheet"]
+            .methods
+            .iter()
+            .map(|m| {
+                let names = m
+                    .calls
+                    .iter()
+                    .map(|c| (c.receiver.as_str(), c.name.as_str()));
+                names.collect()
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                vec![("base", "base")],
+                vec![("this", "Sheet")],
+                vec![("this", "Step"), ("this", "Stop")],
+            ]
+        );
+        assert!(types["Plain"].methods.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_space_before_the_nullable_mark_still_declares_a_button() -> Result<()> {
+        let mut types = Types::new();
+        extract(
+            "Pane.Designer.cs",
+            r#"
+            partial class Pane {
+                private System.Windows.Forms.Button ? spaced;
+                void InitializeComponent() { this.spaced.Text = "Spaced"; }
+            }
+        "#,
+            &mut types,
+        )?;
+        assert!(types["Pane"].controls.contains_key("spaced"));
         Ok(())
     }
 

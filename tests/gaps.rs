@@ -736,3 +736,124 @@ fn a_cut_off_project_file_keeps_the_last_index() {
     write(root, "App.csproj", whole);
     ok(root, &["trace", "Send"]);
 }
+
+#[test]
+fn a_constructor_without_an_initializer_runs_its_parameterless_base() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Panel.cs",
+        r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Open sheet"; this.btn.Click += OnOpen; }
+        void OnOpen(object sender, EventArgs e) { var sheet = new Sheet(); var cache = new Cache(); }
+    }
+    partial class Sheet { public Sheet() { } }
+    class Loader { public void Load() {} public void Warm() {} }
+}"#,
+    );
+    // The base is named in another part, and its own base is outside the sources.
+    write(
+        root,
+        "Sheet.Base.cs",
+        r#"namespace Demo {
+    partial class Sheet : SheetBase { }
+    class SheetBase : Form {
+        Loader loader;
+        public SheetBase() { loader.Load(); }
+    }
+    class Cache : SheetBase {
+        static Loader shared;
+        static Cache() { shared.Warm(); }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open sheet"]);
+    assert!(
+        out.contains("Demo.Sheet.Sheet\tDemo.SheetBase.SheetBase\tconfirmed"),
+        "{out}"
+    );
+    assert!(out.contains("Demo.Loader.Load"), "{out}");
+    // A static constructor has no base call.
+    assert!(out.contains("Demo.Loader.Warm"), "{out}");
+    assert!(!out.contains("Demo.Cache.Cache\tDemo.SheetBase"), "{out}");
+    assert!(!out.contains("No matching base definition"), "{out}");
+    write(
+        root,
+        "Sheet.Base.cs",
+        r#"namespace Demo {
+    partial class Sheet : SheetBase { }
+    class SheetBase : Form { }
+}"#,
+    );
+    let (out, _) = refreshed(root, &["trace", "Open sheet"]);
+    assert!(!out.contains("Demo.Loader.Load"), "{out}");
+}
+
+#[test]
+fn a_local_function_hides_a_method_only_inside_its_block() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Panel.cs",
+        r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Send"; this.btn.Click += OnSend; }
+        void OnSend(object sender, EventArgs e) {
+            if (ready) {
+                Publish();
+                void Publish() { }
+            }
+            Publish();
+        }
+        void Publish() { }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Send"]);
+    let links: Vec<_> = out
+        .lines()
+        .filter(|l| l.contains("Demo.Panel.OnSend\tDemo.Panel.Publish\t"))
+        .collect();
+    assert_eq!(links.len(), 1, "{out}");
+    assert!(links[0].ends_with("\t9"), "{out}");
+}
+
+#[test]
+fn damaged_literal_sql_counts_once_for_each_damaged_line() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let procedures = "CREATE PROC dbo.Run @flag int, @cols nvarchar(max) AS\n\
+         DECLARE @s nvarchar(max) = N'UPDATE dbo.Shelf SET';\n\
+         IF @flag = 1 SET @s = N'DELETE dbo.Shelf WHERE (';\n\
+         EXEC(@s); EXEC(@s);\n\
+         EXEC sp_executesql N'SELECT id FROM dbo.Shelf\n\
+         WHERE (';\n\
+         EXEC(N'DELETE FROM WHERE'); EXEC(N'SELECT FROM WHERE');\n\
+         EXEC(N'UPDATE dbo.Shelf SET ' + @cols);\n";
+    write(root, "Shelf.sql", SHELF);
+    write(root, "Run.sql", procedures);
+    let (out, err) = ok(root, &["impact", "dbo.Shelf"]);
+    assert!(out.contains("unread SQL parts 4"), "{out}{err}");
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|l| l.starts_with("unread\t"))
+        .map(|l| {
+            assert!(
+                l.contains("SQL syntax error") && l.contains("\tRun.sql\t"),
+                "{l}"
+            );
+            l.rsplit('\t').next().unwrap()
+        })
+        .collect();
+    assert_eq!(lines, ["2", "3", "6", "7"], "{err}");
+    write(
+        root,
+        "Run.sql",
+        "CREATE PROC dbo.Run AS EXEC(N'DELETE FROM dbo.Shelf');\n",
+    );
+    let (out, _) = refreshed(root, &["impact", "dbo.Shelf"]);
+    assert!(!out.contains("unread"), "{out}");
+}
