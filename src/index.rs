@@ -255,11 +255,11 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v6\0"),
+        "cs" => sum.update(b"evidence-v8\0"),
         "csproj" => sum.update(b"project-v2\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v3\0"),
-            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v2\0"),
+            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v4\0"),
         },
         _ => {}
     }

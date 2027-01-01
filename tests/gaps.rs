@@ -736,3 +736,358 @@ fn a_cut_off_project_file_keeps_the_last_index() {
     write(root, "App.csproj", whole);
     ok(root, &["trace", "Send"]);
 }
+
+#[test]
+fn a_constructor_without_an_initializer_runs_its_parameterless_base() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Panel.cs",
+        r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Open sheet"; this.btn.Click += OnOpen; }
+        void OnOpen(object sender, EventArgs e) { var sheet = new Sheet(); var cache = new Cache(); }
+    }
+    partial class Sheet { public Sheet() { } }
+    class Loader { public void Load() {} public void Warm() {} }
+}"#,
+    );
+    // The base is named in another part, and its own base is outside the sources.
+    write(
+        root,
+        "Sheet.Base.cs",
+        r#"namespace Demo {
+    partial class Sheet : SheetBase { }
+    class SheetBase : Form {
+        Loader loader;
+        public SheetBase() { loader.Load(); }
+    }
+    class Cache : SheetBase {
+        static Loader shared;
+        static Cache() { shared.Warm(); }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open sheet"]);
+    assert!(
+        out.contains("Demo.Sheet.Sheet\tDemo.SheetBase.SheetBase\tconfirmed"),
+        "{out}"
+    );
+    assert!(out.contains("Demo.Loader.Load"), "{out}");
+    // A static constructor has no base call.
+    assert!(out.contains("Demo.Loader.Warm"), "{out}");
+    assert!(!out.contains("Demo.Cache.Cache\tDemo.SheetBase"), "{out}");
+    assert!(!out.contains("No matching base definition"), "{out}");
+    write(
+        root,
+        "Sheet.Base.cs",
+        r#"namespace Demo {
+    partial class Sheet : SheetBase { }
+    class SheetBase : Form { }
+}"#,
+    );
+    let (out, _) = refreshed(root, &["trace", "Open sheet"]);
+    assert!(!out.contains("Demo.Loader.Load"), "{out}");
+}
+
+#[test]
+fn a_local_function_hides_a_method_only_inside_its_block() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Panel.cs",
+        r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Send"; this.btn.Click += OnSend; }
+        void OnSend(object sender, EventArgs e) {
+            if (ready) {
+                Publish();
+                void Publish() { }
+            }
+            Publish();
+        }
+        void Publish() { }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Send"]);
+    let links: Vec<_> = out
+        .lines()
+        .filter(|l| l.contains("Demo.Panel.OnSend\tDemo.Panel.Publish\t"))
+        .collect();
+    assert_eq!(links.len(), 1, "{out}");
+    assert!(links[0].ends_with("\t9"), "{out}");
+}
+
+#[test]
+fn damaged_literal_sql_counts_once_for_each_damaged_line() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let procedures = "CREATE PROC dbo.Run @flag int, @cols nvarchar(max) AS\n\
+         DECLARE @s nvarchar(max) = N'UPDATE dbo.Shelf SET';\n\
+         IF @flag = 1 SET @s = N'DELETE dbo.Shelf WHERE (';\n\
+         EXEC(@s); EXEC(@s);\n\
+         EXEC sp_executesql N'SELECT id FROM dbo.Shelf\n\
+         WHERE (';\n\
+         EXEC(N'DELETE FROM WHERE'); EXEC(N'SELECT FROM WHERE');\n\
+         EXEC(N'UPDATE dbo.Shelf SET ' + @cols);\n";
+    write(root, "Shelf.sql", SHELF);
+    write(root, "Run.sql", procedures);
+    let (out, err) = ok(root, &["impact", "dbo.Shelf"]);
+    assert!(out.contains("unread SQL parts 4"), "{out}{err}");
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|l| l.starts_with("unread\t"))
+        .map(|l| {
+            assert!(
+                l.contains("SQL syntax error") && l.contains("\tRun.sql\t"),
+                "{l}"
+            );
+            l.rsplit('\t').next().unwrap()
+        })
+        .collect();
+    assert_eq!(lines, ["2", "3", "6", "7"], "{err}");
+    write(
+        root,
+        "Run.sql",
+        "CREATE PROC dbo.Run AS EXEC(N'DELETE FROM dbo.Shelf');\n",
+    );
+    let (out, _) = refreshed(root, &["impact", "dbo.Shelf"]);
+    assert!(!out.contains("unread"), "{out}");
+}
+
+// Each class is in its own file, so that an edit elsewhere leaves the
+// constructors to be read as declarations.
+const OPENER: &str = r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Open"; this.btn.Click += OnOpen; }
+        void OnOpen(object sender, EventArgs e) { var child = new Child(); }
+    }
+}"#;
+
+const LOADER: &str =
+    "namespace Demo { class Loader { public void Load() {} public void Warm() {} } }";
+
+const SHARED_BASE: &str = r#"namespace Demo {
+    class BaseForm : Form {
+        static Loader shared; Loader loader;
+        static BaseForm() { shared.Warm(); }
+        public BaseForm() { loader.Load(); }
+    }
+}"#;
+
+// One confirmed link to the instance constructor, and the static one kept as inferred.
+fn assert_instance_and_static(out: &str, from: &str, to: &str) {
+    let found: Vec<_> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{from}\t{to}()")))
+        .collect();
+    assert_eq!(found.len(), 2, "{out}");
+    assert!(
+        found.iter().any(|l| l.starts_with("\tconfirmed\t")),
+        "{out}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|l| l.starts_with(" static\tinferred\t") && l.contains("Static constructor")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{to}() static\tDemo.Loader.Warm\t")),
+        "{out}"
+    );
+}
+
+// The derived constructor is judged again while its base is only declarations.
+fn check_base_links(derived: &str) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(root, "Base.cs", SHARED_BASE);
+    write(root, "Helper.cs", "namespace Demo { class Helper { } }");
+    write(
+        root,
+        "Child.cs",
+        &format!("namespace Demo {{ class Child : BaseForm {{ Helper helper; {derived} }} }}"),
+    );
+    let check = |out: &str| {
+        assert_instance_and_static(out, "Demo.Child.Child", "Demo.BaseForm.BaseForm");
+        assert!(
+            out.contains("Demo.BaseForm.BaseForm()\tDemo.Loader.Load\t"),
+            "{out}"
+        );
+    };
+    check(&ok(root, &["trace", "Open"]).0);
+    write(
+        root,
+        "Helper.cs",
+        "namespace Demo { class Helper { int edited; } }",
+    );
+    check(&refreshed(root, &["trace", "Open"]).0);
+}
+
+#[test]
+fn an_unwritten_base_call_goes_to_the_instance_constructor() {
+    check_base_links("public Child() { }");
+}
+
+#[test]
+fn a_written_base_call_goes_to_the_instance_constructor() {
+    check_base_links("public Child() : base() { }");
+}
+
+#[test]
+fn creating_an_object_goes_to_the_instance_constructor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(
+        root,
+        "Child.cs",
+        r#"namespace Demo {
+    class Child : Form {
+        static Loader shared;
+        static Child() { shared.Warm(); }
+        public Child() { }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open"]);
+    assert_instance_and_static(&out, "Demo.Panel.OnOpen", "Demo.Child.Child");
+    // Only the caller changes, so the constructors are read as declarations.
+    write(root, "Panel.cs", &format!("{OPENER}\n// edited\n"));
+    let (out, _) = refreshed(root, &["trace", "Open"]);
+    assert_instance_and_static(&out, "Demo.Panel.OnOpen", "Demo.Child.Child");
+    // Without an instance constructor, the static one is still followed as before.
+    write(
+        root,
+        "Child.cs",
+        "namespace Demo { class Child { static Loader shared; static Child() { shared.Warm(); } } }",
+    );
+    let (out, _) = refreshed(root, &["trace", "Open"]);
+    assert!(
+        out.contains("Demo.Panel.OnOpen\tDemo.Child.Child\tconfirmed"),
+        "{out}"
+    );
+    assert!(out.contains("Demo.Child.Child\tDemo.Loader.Warm"), "{out}");
+}
+
+#[test]
+fn a_static_constructor_does_not_link_to_itself() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(
+        root,
+        "Child.cs",
+        r#"namespace Demo {
+    class Child {
+        static Child shared; Loader loader;
+        static Child() { shared = new Child(); }
+        private Child() { loader.Load(); }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open"]);
+    assert!(
+        out.contains("Demo.Child.Child() static\tDemo.Child.Child()\tconfirmed"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Demo.Child.Child() static\tDemo.Child.Child() static"),
+        "{out}"
+    );
+}
+
+// Two referenced libraries declare the same type. One has only a static constructor.
+fn check_competing_types(instance_side: &str) -> String {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let reference =
+        |name: &str| format!(r#"<ProjectReference Include="..\\{name}\\{name}.csproj" />"#);
+    for name in ["App", "Quiet", "Built"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    write(
+        root,
+        "App/App.csproj",
+        &format!(
+            "<Project><ItemGroup>{}{}</ItemGroup></Project>",
+            reference("Quiet"),
+            reference("Built")
+        ),
+    );
+    write(root, "Quiet/Quiet.csproj", "<Project/>");
+    write(root, "Built/Built.csproj", "<Project/>");
+    write(root, "App/Panel.cs", OPENER);
+    write(root, "App/Loader.cs", LOADER);
+    write(
+        root,
+        "Quiet/Child.cs",
+        "namespace Demo { class Child { static Child() { Warm(); } static void Warm() { } } }",
+    );
+    write(
+        root,
+        "Built/Child.cs",
+        &format!(
+            "namespace Demo {{ class Child {{ {instance_side} static void Warm() {{ }} void Load() {{ }} }} }}"
+        ),
+    );
+    ok(root, &["trace", "Open"]);
+    write(root, "App/Panel.cs", &format!("{OPENER}\n// edited\n"));
+    refreshed(root, &["trace", "Open"]).0
+}
+
+#[test]
+fn a_static_constructor_of_another_type_stays_a_candidate() {
+    let instance = "public Child() { this.Load(); }";
+    let both = "static Child() { Warm(); } public Child() { this.Load(); }";
+    for instance_side in [instance, both] {
+        let out = check_competing_types(instance_side);
+        let found: Vec<_> = out
+            .lines()
+            .filter(|l| l.contains("Demo.Panel.OnOpen\t") && l.contains("Demo.Child.Child"))
+            .collect();
+        for project in ["Quiet", "Built"] {
+            assert!(
+                found
+                    .iter()
+                    .any(|l| l.contains(&format!("[{project}/{project}.csproj] Demo.Child.Child"))),
+                "{out}"
+            );
+        }
+        assert!(found.iter().all(|l| l.contains("\tinferred\t")), "{out}");
+    }
+}
+
+#[test]
+fn runtime_text_stays_unknown_inside_nested_literals() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let procedures = "CREATE PROC dbo.Run @cols nvarchar(max) AS\n\
+         EXEC(N'EXEC(N''UPDATE dbo.Shelf SET ' + @cols + N''')');\n\
+         EXEC(N'EXEC(N''EXEC(N''''UPDATE dbo.Shelf SET ' + @cols + N''''')'')');\n\
+         EXEC(N'EXEC sp_executesql N''UPDATE dbo.Shelf SET ' + @cols + N'''');\n\
+         EXEC(N'DECLARE @s nvarchar(max) = N''UPDATE dbo.Shelf SET ' + @cols + N'''; EXEC(@s)');\n\
+         EXEC(N'EXEC(N''' + @cols + N''')');\n";
+    write(root, "Shelf.sql", SHELF);
+    write(root, "Run.sql", procedures);
+    let (out, err) = ok(root, &["impact", "dbo.Shelf"]);
+    assert!(!out.contains("unread"), "{out}{err}");
+    // Fixed text is still judged, beside runtime text or on its own.
+    write(
+        root,
+        "Run.sql",
+        "CREATE PROC dbo.Run @id nvarchar(max) AS\n\
+         EXEC(N'EXEC(N''DELETE dbo.Shelf WHERE ('')');\n\
+         EXEC(N'EXEC(N''SELECT FROM WHERE''); SELECT id FROM dbo.Shelf WHERE id = ' + @id);\n",
+    );
+    let (out, err) = refreshed(root, &["impact", "dbo.Shelf"]);
+    assert!(out.contains("unread SQL parts 2"), "{out}{err}");
+}

@@ -1,9 +1,40 @@
+use std::{cell::RefCell, collections::HashMap};
+
 use tree_sitter::Node;
 
 use super::{children, describe};
 
+/// The skip guards of each block, read once for all the occurrences inside it.
+/// Keyed by node, so use one value for one syntax tree.
+#[derive(Default)]
+pub(super) struct Blocks(RefCell<HashMap<usize, Block>>);
+
+// Guards in source order, and for each statement the range of them it follows.
+struct Block {
+    guards: Vec<String>,
+    seen: HashMap<usize, (usize, usize)>,
+}
+
+impl Block {
+    fn read(block: Node<'_>, source: &str) -> Self {
+        let mut guards = Vec::new();
+        let mut seen = HashMap::new();
+        // A label can be reached without passing the guards above it.
+        let mut from = 0;
+        for statement in block.named_children(&mut block.walk()) {
+            seen.insert(statement.id(), (from, guards.len()));
+            if statement.kind() == "labeled_statement" {
+                from = guards.len();
+            } else if let Some(guard) = skip_guard(statement, source) {
+                guards.push(guard);
+            }
+        }
+        Self { guards, seen }
+    }
+}
+
 /// Record the source conditions around an occurrence without evaluating them.
-pub(super) fn conditions(mut node: Node<'_>, source: &str) -> Vec<String> {
+pub(super) fn conditions(mut node: Node<'_>, source: &str, blocks: &Blocks) -> Vec<String> {
     let mut evidence = Vec::new();
     while let Some(parent) = node.parent() {
         match parent.kind() {
@@ -51,16 +82,13 @@ pub(super) fn conditions(mut node: Node<'_>, source: &str) -> Vec<String> {
                 }
             }
             "block" if node.kind() != "labeled_statement" => {
-                let mut sibling = node.prev_named_sibling();
-                while let Some(previous) = sibling {
-                    if previous.kind() == "labeled_statement" {
-                        break;
-                    }
-                    if let Some(guard) = skip_guard(previous, source) {
-                        evidence.push(guard);
-                    }
-                    sibling = previous.prev_named_sibling();
-                }
+                let mut blocks = blocks.0.borrow_mut();
+                let block = blocks
+                    .entry(parent.id())
+                    .or_insert_with(|| Block::read(parent, source));
+                let (from, to) = block.seen[&node.id()];
+                // Nearest first. The whole list is reversed below.
+                evidence.extend(block.guards[from..to].iter().rev().cloned());
             }
             _ => {}
         }
@@ -128,6 +156,18 @@ mod tests {
         children(node).find_map(|child| invocation(child, source, name))
     }
 
+    // Reading the earlier statements again for each call took minutes at this size.
+    #[test]
+    fn a_long_block_is_read_once() {
+        let calls: String = (0..8000).map(|i| format!("Add(item{i});\n")).collect();
+        let source = format!("class Big {{ void Fill() {{\n{calls}}} }}");
+        let mut types = crate::csharp::Types::new();
+        let start = std::time::Instant::now();
+        crate::csharp::extract("Big.cs", &source, &mut types).unwrap();
+        assert_eq!(types["Big"].methods[0].calls.len(), 8000);
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
     #[test]
     fn records_local_branch_and_early_exit_evidence_in_source_order() {
         let source = r#"class Pane {
@@ -153,7 +193,11 @@ mod tests {
             .unwrap();
         let tree = parser.parse(source, None).unwrap();
         assert!(!tree.root_node().has_error());
-        let at = |name| conditions(invocation(tree.root_node(), source, name).unwrap(), source);
+        let blocks = Blocks::default();
+        let at = |name| {
+            let node = invocation(tree.root_node(), source, name).unwrap();
+            conditions(node, source, &blocks)
+        };
         assert_eq!(
             &at("Check")[..],
             [

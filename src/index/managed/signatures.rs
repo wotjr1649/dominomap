@@ -25,6 +25,8 @@ struct Signature {
     params: Vec<String>,
     param_names: Vec<String>,
     constructor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    static_constructor: bool,
     inheritable: bool,
     operation: bool,
 }
@@ -42,6 +44,7 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     params: m.params.clone(),
                     param_names: m.param_names.clone(),
                     constructor: m.constructor,
+                    static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
                     operation: m.operation,
                 })
@@ -75,6 +78,7 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     param_names: m.param_names,
                     constructor: m.constructor,
                     setup: false,
+                    static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
                     operation: m.operation,
                     calls: Vec::new(),
