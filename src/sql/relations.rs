@@ -160,7 +160,11 @@ fn write(
         return None;
     };
     let Some(name) = object_name(reference, source) else {
-        if !source[reference.byte_range()].starts_with(['@', '#']) {
+        // A temporary table has no source definition, quoted or not.
+        if !reference
+            .child_by_field_name("name")
+            .is_some_and(|leaf| identifier(leaf, source).starts_with(['@', '#']))
+        {
             gap(procedure, reference);
         }
         return None;

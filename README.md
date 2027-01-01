@@ -77,12 +77,15 @@ The CLI follows event handlers, typed calls, WCF operations and adapter commands
 
 The reason column shows arguments, conditions and locations. Numbers such as `#002` identify occurrences within a method. They describe code order, which can differ from runtime order. Expressions retain identifiers and simple column keys while masking ordinary string and numeric values.
 
+A table that procedures name but no SQL file creates is still listed, marked `table definition not found`, and `impact` can start from it. A view is listed by name, but what it reads is not analyzed. The [rules](docs/specs/overview.md#tables-without-a-definition-and-views) say which names count as tables.
+
 Each query reads and hashes the full content of the source files on up to eight threads. SQLite caches parsed facts by content and keeps links for each project. Changed or deleted files trigger updates to affected links. Deletions persist even if the requested button or table disappears. A failed read or a different source root leaves the saved index intact.
 
 ## Limits
 
 - This prototype reads UTF-8 C# and T-SQL locally. It does not run the target or verify runtime data, deployment or database changes.
 - Project matching supports simple SDK projects and literal `Compile` and `ProjectReference` paths. It does not evaluate MSBuild. Row state tracking covers the first argument and the filter patterns in the examples.
+- View content and triggers are not analyzed. `impact` on a table does not reach callers that use it only through them.
 - A partial path reports the unresolved step and exits successfully. So does a query over damaged SQL, whose unread parts the summary counts. Missing or ambiguous starting points, file errors and database errors return a failure status.
 - Dynamic SQL analysis covers literal text, concatenation, local variable assignments, `IF/ELSE` branches and `WHILE` loops. It does not evaluate loop conditions, arbitrary functions or remote execution.
 

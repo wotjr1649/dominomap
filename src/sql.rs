@@ -3,6 +3,9 @@ mod dynamic;
 #[cfg(test)]
 mod evaluation;
 mod relations;
+pub(crate) mod tables;
+
+use std::{collections::BTreeSet, ops::Range};
 
 use crate::search::{Kind as SearchKind, Span};
 
@@ -68,10 +71,32 @@ pub(crate) fn command_name(name: &str) -> String {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SqlFacts {
     pub tables: Vec<(String, usize)>,
+    // Only the names. What a view reads is not analyzed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<(String, usize)>,
     pub procedures: Vec<Procedure>,
     // Parts of the file that could not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
+}
+
+impl SqlFacts {
+    // The spellings that can stand for a table of this database, once each,
+    // from fixed and from recovered text.
+    pub fn table_names(&self) -> BTreeSet<&str> {
+        self.procedures
+            .iter()
+            .flat_map(|proc| {
+                proc.accesses.iter().map(|a| a.table.as_str()).chain(
+                    proc.executions
+                        .iter()
+                        .filter(|e| e.operation.is_some())
+                        .filter_map(|e| e.target.as_deref()),
+                )
+            })
+            .filter(|name| tables::scope(name) == tables::Scope::Local)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -266,6 +291,225 @@ fn object_name(tokens: &[Token], start: usize) -> Option<(String, usize)> {
     Some((name, end))
 }
 
+// Transact-SQL reserved words, as Microsoft Learn lists them. One of them names
+// a table only when it is bracketed or quoted.
+const RESERVED: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "AUTHORIZATION",
+    "BACKUP",
+    "BEGIN",
+    "BETWEEN",
+    "BREAK",
+    "BROWSE",
+    "BULK",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CHECK",
+    "CHECKPOINT",
+    "CLOSE",
+    "CLUSTERED",
+    "COALESCE",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "COMPUTE",
+    "CONSTRAINT",
+    "CONTAINS",
+    "CONTAINSTABLE",
+    "CONTINUE",
+    "CONVERT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURSOR",
+    "DATABASE",
+    "DBCC",
+    "DEALLOCATE",
+    "DECLARE",
+    "DEFAULT",
+    "DELETE",
+    "DENY",
+    "DESC",
+    "DISK",
+    "DISTINCT",
+    "DISTRIBUTED",
+    "DOUBLE",
+    "DROP",
+    "DUMP",
+    "ELSE",
+    "END",
+    "ERRLVL",
+    "ESCAPE",
+    "EXCEPT",
+    "EXEC",
+    "EXECUTE",
+    "EXISTS",
+    "EXIT",
+    "EXTERNAL",
+    "FETCH",
+    "FILE",
+    "FILLFACTOR",
+    "FOR",
+    "FOREIGN",
+    "FREETEXT",
+    "FREETEXTTABLE",
+    "FROM",
+    "FULL",
+    "FUNCTION",
+    "GOTO",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "HOLDLOCK",
+    "IDENTITY",
+    "IDENTITYCOL",
+    "IDENTITY_INSERT",
+    "IF",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "JOIN",
+    "KEY",
+    "KILL",
+    "LEFT",
+    "LIKE",
+    "LINENO",
+    "LOAD",
+    "MERGE",
+    "NATIONAL",
+    "NOCHECK",
+    "NONCLUSTERED",
+    "NOT",
+    "NULL",
+    "NULLIF",
+    "OF",
+    "OFF",
+    "OFFSETS",
+    "ON",
+    "OPEN",
+    "OPENDATASOURCE",
+    "OPENQUERY",
+    "OPENROWSET",
+    "OPENXML",
+    "OPTION",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PERCENT",
+    "PIVOT",
+    "PLAN",
+    "PRECISION",
+    "PRIMARY",
+    "PRINT",
+    "PROC",
+    "PROCEDURE",
+    "PUBLIC",
+    "RAISERROR",
+    "READ",
+    "READTEXT",
+    "RECONFIGURE",
+    "REFERENCES",
+    "REPLICATION",
+    "RESTORE",
+    "RESTRICT",
+    "RETURN",
+    "REVERT",
+    "REVOKE",
+    "RIGHT",
+    "ROLLBACK",
+    "ROWCOUNT",
+    "ROWGUIDCOL",
+    "RULE",
+    "SAVE",
+    "SCHEMA",
+    "SECURITYAUDIT",
+    "SELECT",
+    "SEMANTICKEYPHRASETABLE",
+    "SEMANTICSIMILARITYDETAILSTABLE",
+    "SEMANTICSIMILARITYTABLE",
+    "SESSION_USER",
+    "SET",
+    "SETUSER",
+    "SHUTDOWN",
+    "SOME",
+    "STATISTICS",
+    "SYSTEM_USER",
+    "TABLE",
+    "TABLESAMPLE",
+    "TEXTSIZE",
+    "THEN",
+    "TO",
+    "TOP",
+    "TRAN",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUNCATE",
+    "TRY_CONVERT",
+    "TSEQUAL",
+    "UNION",
+    "UNIQUE",
+    "UNPIVOT",
+    "UPDATE",
+    "UPDATETEXT",
+    "USE",
+    "USER",
+    "VALUES",
+    "VARYING",
+    "VIEW",
+    "WAITFOR",
+    "WHEN",
+    "WHERE",
+    "WHILE",
+    "WITH",
+    "WRITETEXT",
+];
+
+// This reader takes what follows FROM or a write verb, so a reserved word there
+// means the text goes on without a table name.
+fn table_name(tokens: &[Token], start: usize) -> Option<(String, usize)> {
+    if RESERVED
+        .iter()
+        .any(|reserved| word(tokens, start, reserved))
+    {
+        return None;
+    }
+    object_name(tokens, start)
+}
+
+// GRANT, DENY and REVOKE list permissions, not statements. Returns where the
+// list ends. WITH GRANT OPTION starts none.
+fn after_permissions(tokens: &[Token], start: usize) -> Option<usize> {
+    if !["GRANT", "DENY", "REVOKE"]
+        .iter()
+        .any(|keyword| word(tokens, start, keyword))
+        || word(tokens, start + 1, "OPTION")
+    {
+        return None;
+    }
+    (start + 1..tokens.len()).find(|&end| {
+        word(tokens, end, "TO")
+            || word(tokens, end, "FROM")
+            || punctuation(tokens, end, ';')
+            || batch_separator(tokens, end)
+    })
+}
+
 fn batch_separator(tokens: &[Token], index: usize) -> bool {
     let line = tokens[index].line;
     if !word(tokens, index, "GO") || (index > 0 && tokens[index - 1].line == line) {
@@ -312,17 +556,43 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
             }
             if punctuation(tokens, index, ';')
                 || batch_separator(tokens, index)
+                // Receive is not reserved, so a column or a table can be named that.
+                || word(tokens, index, "RECEIVE") && word(tokens, index + 1, "TOP")
                 || cases == 0
                     && [
-                        "SELECT", "UPDATE", "DELETE", "INSERT", "EXEC", "EXECUTE", "MERGE",
-                        "CREATE", "ALTER", "DECLARE", "RETURN", "BEGIN", "END", "IF", "ELSE",
+                        "SELECT",
+                        "UPDATE",
+                        "DELETE",
+                        "INSERT",
+                        "EXEC",
+                        "EXECUTE",
+                        "MERGE",
+                        "CREATE",
+                        "ALTER",
+                        "DECLARE",
+                        "RETURN",
+                        "BEGIN",
+                        "END",
+                        "IF",
+                        "ELSE",
+                        "OPEN",
+                        "FETCH",
+                        "CLOSE",
+                        "DEALLOCATE",
+                        "GRANT",
+                        "DENY",
+                        "REVOKE",
+                        "RESTORE",
+                        "DROP",
                     ]
                     .iter()
                     .any(|keyword| word(tokens, index, keyword))
             {
                 break;
             }
-            if cases == 0 && word(tokens, index, "FROM") {
+            // IS DISTINCT FROM compares two values.
+            let from = word(tokens, index, "FROM") && !word(tokens, index - 1, "DISTINCT");
+            if cases == 0 && from {
                 in_from = true;
             } else if cases == 0
                 && [
@@ -342,10 +612,10 @@ fn table_sources(tokens: &[Token], start: usize) -> Vec<Source> {
                 in_from = false;
             }
             if cases == 0
-                && (word(tokens, index, "FROM")
+                && (from
                     || word(tokens, index, "JOIN")
                     || in_from && punctuation(tokens, index, ','))
-                && let Some((table, end)) = object_name(tokens, index + 1)
+                && let Some((table, end)) = table_name(tokens, index + 1)
                 && !punctuation(tokens, end, '(')
             {
                 let alias = if word(tokens, end, "AS") {
@@ -418,12 +688,9 @@ fn table_accesses(tokens: &[Token], start: usize, accesses: &mut Vec<Access>) {
             _ => "",
         };
         first += usize::from(word(tokens, first, optional));
-        let Some((mut table, end)) = object_name(tokens, first) else {
+        let Some((mut table, end)) = table_name(tokens, first) else {
             return;
         };
-        if word(tokens, first, "TOP") {
-            return;
-        }
         let mut sources = Vec::new();
         if operation != Operation::Insert {
             sources = table_sources(tokens, end);
@@ -458,11 +725,123 @@ fn table_accesses(tokens: &[Token], start: usize, accesses: &mut Vec<Access>) {
     if let Some(index) = target_source {
         sources.remove(index);
     }
-    accesses.extend(sources.into_iter().map(|source| Access {
+    accesses.extend(sources.into_iter().map(read));
+}
+
+fn read(source: Source) -> Access {
+    Access {
         table: source.table,
         line: source.line,
         operation: Operation::Select,
-    }));
+    }
+}
+
+// Common table expression names, each with the tokens of the statement that
+// can use it.
+fn common_tables(tokens: &[Token]) -> Vec<(Range<usize>, &str)> {
+    let mut found = Vec::new();
+    for start in 0..tokens.len() {
+        if !word(tokens, start, "WITH") {
+            continue;
+        }
+        let mut next = start + 1;
+        let mut names = Vec::new();
+        while let Some(name) = name_part_at(tokens, next) {
+            let mut i = next + 1;
+            if punctuation(tokens, i, '(') {
+                i = dynamic::after_parens(tokens, i);
+            }
+            if !word(tokens, i, "AS") || !punctuation(tokens, i + 1, '(') {
+                break;
+            }
+            names.push(name);
+            i = dynamic::after_parens(tokens, i + 1);
+            if !punctuation(tokens, i, ',') {
+                break;
+            }
+            next = i + 1;
+        }
+        if !names.is_empty() {
+            let end = dynamic::statement_end(tokens, start, 0);
+            found.extend(names.into_iter().map(|name| (start..end, name)));
+        }
+    }
+    found
+}
+
+// A MERGE action names no target of its own, and a rowset function is not a
+// table. Both write something this reader cannot follow. Also returns where to
+// look for what a statement with a rowset target reads.
+fn unread_write(tokens: &[Token], start: usize) -> Option<(Operation, Option<usize>)> {
+    let (operation, optional) = if word(tokens, start, "INSERT") {
+        (Operation::Insert, "INTO")
+    } else if word(tokens, start, "UPDATE") {
+        (Operation::Update, "")
+    } else if word(tokens, start, "DELETE") {
+        (Operation::Delete, "FROM")
+    } else {
+        return None;
+    };
+    let target = start + 1 + usize::from(word(tokens, start + 1, optional));
+    let action = start > 0 && word(tokens, start - 1, "THEN");
+    let rowset = ["OPENDATASOURCE", "OPENQUERY", "OPENROWSET"]
+        .iter()
+        .any(|function| word(tokens, target, function));
+    // INSERT reads through a SELECT, which is a statement of its own here.
+    let sources = (rowset && operation != Operation::Insert).then_some(target + 1);
+    (action || rowset).then_some((operation, sources))
+}
+
+// A common table expression is not a table, and its body records what it reads.
+// Returns a write this reader cannot follow to a table.
+fn physical_accesses(
+    tokens: &[Token],
+    start: usize,
+    common: &[(Range<usize>, &str)],
+    accesses: &mut Vec<Access>,
+) -> Option<Access> {
+    // These write verbs start no statement. FOR UPDATE belongs to a cursor or a
+    // trigger. ON DELETE NO ACTION belongs to a foreign key, and since SET
+    // NOCOUNT ON can precede a statement, the action is read too. The other
+    // foreign key actions start with reserved words, which name no table.
+    if start > 0
+        && !word(tokens, start, "SELECT")
+        && (word(tokens, start - 1, "FOR")
+            || word(tokens, start - 1, "ON")
+                && word(tokens, start + 1, "NO")
+                && word(tokens, start + 2, "ACTION"))
+    {
+        return None;
+    }
+    let mut index = accesses.len();
+    let mut unread = None;
+    if let Some((operation, sources)) = unread_write(tokens, start) {
+        unread = Some(Access {
+            table: String::new(),
+            line: tokens[start].line,
+            operation,
+        });
+        if let Some(from) = sources {
+            accesses.extend(table_sources(tokens, from).into_iter().map(read));
+        }
+    } else {
+        table_accesses(tokens, start, accesses);
+    }
+    while index < accesses.len() {
+        let table = &accesses[index].table;
+        if common
+            .iter()
+            .any(|(range, name)| range.contains(&start) && name.eq_ignore_ascii_case(table))
+        {
+            let access = accesses.remove(index);
+            if access.operation != Operation::Select {
+                unread = Some(access);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    unread
 }
 
 fn header_comments(source: &str, spans: &mut [Span], start: usize, end: usize) {
@@ -498,12 +877,17 @@ pub(crate) fn extract_with_spans(source: &str) -> (SqlFacts, Vec<Span>) {
     let tokens = tokenize(source, Some(&mut spans));
     let mut facts = SqlFacts::default();
     let mut procedure = None::<usize>;
+    let common = common_tables(&tokens);
     let mut i = 0;
     while i < tokens.len() {
         let start = i;
         i += 1;
         if batch_separator(&tokens, start) {
             procedure = None;
+            continue;
+        }
+        if let Some(end) = after_permissions(&tokens, start) {
+            i = end;
             continue;
         }
 
@@ -545,11 +929,29 @@ pub(crate) fn extract_with_spans(source: &str) -> (SqlFacts, Vec<Span>) {
                 && word(&tokens, kind, "TABLE")
                 && let Some((name, end)) = object_name(&tokens, kind + 1)
             {
-                facts.tables.push((name, line));
+                // Brackets let a temporary name through the word check.
+                if tables::scope(&name) != tables::Scope::Temporary {
+                    facts.tables.push((name, line));
+                }
+                i = end;
+            } else if word(&tokens, kind, "VIEW")
+                && let Some((name, end)) = object_name(&tokens, kind + 1)
+            {
+                procedure = None;
+                facts.views.push((name, line));
                 i = end;
             }
         } else if let Some(index) = procedure {
-            table_accesses(&tokens, start, &mut facts.procedures[index].accesses);
+            let proc = &mut facts.procedures[index];
+            // Several MERGE actions on one line are one unread step.
+            if let Some(write) = physical_accesses(&tokens, start, &common, &mut proc.accesses)
+                && proc.gaps.last().is_none_or(|gap| gap.line != write.line)
+            {
+                proc.gaps.push(Gap {
+                    line: write.line,
+                    reason: "Cannot resolve the write target to a single table".into(),
+                });
+            }
         }
     }
     (facts, spans)

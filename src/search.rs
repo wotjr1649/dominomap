@@ -10,6 +10,8 @@ pub(crate) enum Kind {
     Label,
     Name,
     Table,
+    View,
+    UndefinedTable,
     Procedure,
     Header,
     Comment,
@@ -21,6 +23,8 @@ impl Kind {
             Self::Label => "label",
             Self::Name => "name",
             Self::Table => "table",
+            Self::View => "view, content not analyzed",
+            Self::UndefinedTable => "table without definition",
             Self::Procedure => "procedure",
             Self::Header => "procedure header",
             Self::Comment => "comment",
@@ -125,8 +129,10 @@ impl Search {
             })
         };
         if !kind.documentation() {
-            let short = matches!(kind, Kind::Procedure | Kind::Table)
-                && crate::sql::short_name(&key) == self.term;
+            let short = matches!(
+                kind,
+                Kind::Procedure | Kind::Table | Kind::View | Kind::UndefinedTable
+            ) && crate::sql::short_name(&key) == self.term;
             let basis = if key == self.term || short {
                 Basis::Exact
             } else {
@@ -158,21 +164,30 @@ impl Search {
 
     pub fn finish(mut self, db: &Connection, projects: &Projects) -> Result<Vec<Hit>> {
         // A SQL definition and its spelling come from the same index used by impact.
-        let mut query = db
-            .prepare("SELECT kind,name,file,line FROM nodes WHERE kind IN ('table','procedure')")?;
+        let mut query = db.prepare(
+            "SELECT kind,name,file,line,id FROM nodes
+             WHERE kind IN ('table','view','undefined','procedure')",
+        )?;
+        // A table without a definition is located where SQL first names it.
+        let mut first =
+            db.prepare("SELECT file,line FROM edges WHERE to_id=? ORDER BY file,line LIMIT 1")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            let kind = if row.get_ref(0)?.as_str()? == "table" {
-                Kind::Table
-            } else {
-                Kind::Procedure
+            let name = row.get_ref(1)?.as_str()?;
+            let kind = match row.get_ref(0)?.as_str()? {
+                "table" => Kind::Table,
+                "view" => Kind::View,
+                "undefined" => Kind::UndefinedTable,
+                _ => Kind::Procedure,
             };
-            self.record(
-                kind,
-                row.get_ref(1)?.as_str()?,
-                row.get_ref(2)?.as_str()?,
-                row.get(3)?,
-            );
+            if kind != Kind::UndefinedTable {
+                self.record(kind, name, row.get_ref(2)?.as_str()?, row.get(3)?);
+            } else if compact(name).contains(&self.term) {
+                let (file, line) = first.query_row([row.get::<_, usize>(4)?], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get(1)?))
+                })?;
+                self.record(kind, name, &file, line);
+            }
         }
         let mut hits = Vec::new();
         for hit in self.hits {
