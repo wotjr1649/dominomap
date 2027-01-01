@@ -1,0 +1,322 @@
+//! Select old and new project groups, then narrow the work to classes.
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, Statement, params};
+
+use super::{Changed, Facts, Update, merge_types};
+use crate::{
+    csharp,
+    graph::{Classes, Graph, Site, SqlTargets, constructions},
+    project::{Projects, path_key},
+    sql::{command_name, short_name},
+};
+
+mod classes;
+mod methods;
+mod signatures;
+
+pub(super) struct Summary {
+    calls: Vec<String>,
+    links: Vec<classes::Links>,
+    method_calls: Vec<u8>,
+}
+
+pub(super) struct Cache<'db> {
+    calls: Statement<'db>,
+    links: Statement<'db>,
+    signatures: Statement<'db>,
+    methods: Statement<'db>,
+}
+
+impl<'db> Cache<'db> {
+    pub(super) fn new(db: &'db Connection) -> Result<Self> {
+        Ok(Self {
+            calls: db
+                .prepare("INSERT OR IGNORE INTO csharp_constructors(hash,names) VALUES(?,?)")?,
+            links: db.prepare("INSERT OR IGNORE INTO csharp_classes(hash,links) VALUES(?,?)")?,
+            signatures: db
+                .prepare("INSERT OR IGNORE INTO csharp_signatures(hash,signatures) VALUES(?,?)")?,
+            methods: db
+                .prepare("INSERT OR IGNORE INTO csharp_method_calls(hash,calls) VALUES(?,?)")?,
+        })
+    }
+
+    pub(super) fn remember(&mut self, hash: &[u8], types: &csharp::Types) -> Result<Summary> {
+        let mut calls: Vec<_> = constructions(types.values()).into_iter().collect();
+        calls.sort_unstable();
+        let links = classes::summarize(types);
+        self.calls
+            .execute(params![hash, serde_json::to_vec(&calls)?])?;
+        self.links
+            .execute(params![hash, serde_json::to_vec(&links)?])?;
+        self.signatures
+            .execute(params![hash, signatures::encode(types)?])?;
+        let method_calls = methods::encode(types)?;
+        self.methods.execute(params![hash, method_calls])?;
+        Ok(Summary {
+            calls,
+            links,
+            method_calls,
+        })
+    }
+}
+
+fn types(read: &mut Statement<'_>, hash: &[u8]) -> Result<csharp::Types> {
+    let facts: Facts = read.query_row([hash], |row| {
+        Ok(serde_json::from_slice(row.get_ref(0)?.as_blob()?))
+    })??;
+    let Facts::CSharp(types) = facts else {
+        bail!("Expected C# source facts")
+    };
+    Ok(types)
+}
+
+// A missing row in any summary table triggers backfill on older indexes.
+fn summaries<'a>(
+    db: &Connection,
+    hashes: impl Iterator<Item = &'a Vec<u8>>,
+) -> Result<HashMap<Vec<u8>, Summary>> {
+    let mut all = HashMap::<Vec<u8>, Summary>::new();
+    let mut cached = db.prepare(
+        "SELECT c.hash,c.names,k.links FROM csharp_constructors c
+                                 JOIN csharp_classes k ON k.hash=c.hash
+                                 JOIN csharp_signatures s ON s.hash=c.hash",
+    )?;
+    let mut rows = cached.query([])?;
+    while let Some(row) = rows.next()? {
+        all.insert(
+            row.get(0)?,
+            Summary {
+                calls: serde_json::from_slice(row.get_ref(1)?.as_blob()?)?,
+                links: serde_json::from_slice(row.get_ref(2)?.as_blob()?)?,
+                method_calls: Vec::new(),
+            },
+        );
+    }
+    // One scan instead of a random lookup per file and then another query
+    // per candidate caller. Decode payloads only for changed declarations.
+    let mut methods = db.prepare("SELECT hash,calls FROM csharp_method_calls")?;
+    let mut rows = methods.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(summary) = all.get_mut(row.get_ref(0)?.as_blob()?) {
+            summary.method_calls = row.get(1)?;
+        }
+    }
+    let mut read = db.prepare("SELECT facts FROM contents WHERE hash=?")?;
+    let mut cache = Cache::new(db)?;
+    for hash in hashes {
+        if all.get(hash).is_none_or(|s| s.method_calls.is_empty()) {
+            let summary = cache.remember(hash, &types(&mut read, hash)?)?;
+            all.insert(hash.clone(), summary);
+        }
+    }
+    Ok(all)
+}
+
+struct Member<'a> {
+    path: &'a str,
+    hash: &'a Vec<u8>,
+    owners: Vec<String>,
+    earlier: Option<Vec<String>>,
+    group: String,
+}
+
+#[derive(Default)]
+struct Groups {
+    neighbors: HashMap<String, Vec<String>>,
+    selected: HashSet<String>,
+}
+
+impl Groups {
+    fn connect(&mut self, a: &str, b: &str) {
+        let (a, b) = (path_key(a), path_key(b));
+        self.neighbors.entry(a.clone()).or_default().push(b.clone());
+        self.neighbors.entry(b).or_default().push(a);
+    }
+
+    fn expand(&mut self) {
+        let mut todo: Vec<_> = self.selected.iter().cloned().collect();
+        while let Some(id) = todo.pop() {
+            for neighbor in self.neighbors.remove(&id).unwrap_or_default() {
+                if self.selected.insert(neighbor.clone()) {
+                    todo.push(neighbor);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn update(
+    db: &Connection,
+    previous: &BTreeMap<String, Vec<u8>>,
+    deleted: &HashSet<String>,
+    before: Option<&Projects>,
+    projects: &Projects,
+) -> Result<Option<Update>> {
+    let mut groups = Groups::default();
+    for (a, b) in projects
+        .links()
+        .chain(before.into_iter().flat_map(Projects::links))
+    {
+        groups.connect(&a, b);
+    }
+    let old = before.unwrap_or(projects);
+    let mut paths = db
+        .prepare("SELECT path,hash FROM files WHERE path LIKE '%.cs' ORDER BY path")?
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    for (path, hash) in previous {
+        if path.to_ascii_lowercase().ends_with(".csproj") {
+            groups.selected.insert(path_key(path));
+        } else if deleted.contains(path) {
+            paths.insert(path.clone(), hash.clone());
+        }
+    }
+    let summaries = summaries(
+        db,
+        paths.values().chain(
+            previous
+                .iter()
+                .filter(|(p, _)| p.to_ascii_lowercase().ends_with(".cs"))
+                .map(|(_, hash)| hash),
+        ),
+    )?;
+    let mut old_calls = HashSet::new();
+    let mut calls = HashSet::new();
+    let mut membership = Vec::new();
+    for (path, hash) in &paths {
+        let owners = if deleted.contains(path) {
+            Vec::new()
+        } else {
+            projects.owners(path)
+        };
+        let earlier = if before.is_some() || deleted.contains(path) {
+            Some(old.owners(path))
+        } else {
+            None
+        };
+        let prior = earlier.as_ref().unwrap_or(&owners);
+        if !prior.is_empty() {
+            old_calls.extend(
+                summaries[previous.get(path).unwrap_or(hash)]
+                    .calls
+                    .iter()
+                    .cloned(),
+            );
+        }
+        if !owners.is_empty() {
+            calls.extend(summaries[hash].calls.iter().cloned());
+        }
+        // A shared file can contribute to multiple partial classes. Join its
+        // old and new owners even when the file itself has not changed.
+        let Some(first) = owners.first().or_else(|| prior.first()) else {
+            continue;
+        };
+        for other in owners.iter().chain(prior).filter(|id| *id != first) {
+            groups.connect(first, other);
+        }
+        let key = path_key(first);
+        if previous.contains_key(path) || prior != &owners {
+            groups.selected.insert(key.clone());
+        }
+        membership.push(Member {
+            path,
+            hash,
+            owners,
+            earlier,
+            group: key,
+        });
+    }
+    // Constructor bodies are gated by a global set, even across disconnected
+    // projects. A change can wake a caller for which no old edge exists.
+    if old_calls != calls {
+        return Ok(None);
+    }
+    groups.expand();
+    membership.retain(|m| groups.selected.contains(&m.group));
+    let mut plan = classes::plan(&membership, &summaries, previous, old, projects);
+    let mut changed = Changed {
+        projects: true,
+        ..Changed::default()
+    };
+    if before.is_none() {
+        methods::narrow(
+            db,
+            &membership,
+            previous,
+            projects,
+            &summaries,
+            &mut plan,
+            &mut changed,
+        )?;
+    }
+    drop(summaries);
+    let load = plan.load();
+    let dirty = plan.dirty;
+    let mut files = HashSet::new();
+    let mut classes = Classes::new();
+    let mut read = db.prepare("SELECT facts FROM contents WHERE hash=?")?;
+    let mut signatures = db.prepare("SELECT signatures FROM csharp_signatures WHERE hash=?")?;
+    for (i, member) in membership.into_iter().enumerate() {
+        if !load[i] {
+            continue;
+        }
+        let Member {
+            path, hash, owners, ..
+        } = member;
+        if dirty[i] {
+            files.insert(path.to_owned());
+        }
+        if !owners.is_empty() {
+            let types = if dirty[i] {
+                types(&mut read, hash)?
+            } else {
+                signatures.query_row([hash], |row| {
+                    Ok(signatures::decode(row.get_ref(0)?.as_blob()?))
+                })??
+            };
+            if !dirty[i] {
+                for project in &owners {
+                    changed
+                        .read_only
+                        .extend(types.keys().map(|name| (project.clone(), name.clone())));
+                }
+            }
+            merge_types(&mut classes, path, &owners, types);
+        }
+    }
+    let mut graph = Graph::default();
+    let mut targets = SqlTargets::default();
+    let mut sql_ids = Vec::new();
+    let wanted: HashSet<_> = classes
+        .iter()
+        .filter(|(key, _)| !changed.read_only.contains(*key))
+        .flat_map(|(_, class)| class.commands.values())
+        .flat_map(|commands| commands.values())
+        .filter_map(|c| c.procedure.as_ref())
+        .map(|(name, _)| short_name(&command_name(name)).to_ascii_lowercase())
+        .collect();
+    if !wanted.is_empty() {
+        let mut query =
+            db.prepare("SELECT id,name,file,line FROM nodes WHERE kind='procedure' ORDER BY id")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(1)?.as_str()?;
+            if wanted.contains(&short_name(name).to_ascii_lowercase()) {
+                let site = Site::new(row.get_ref(2)?.as_str()?, row.get(3)?);
+                let id = graph.node("procedure", name.to_owned(), site, false);
+                targets.insert("procedure", name, id);
+                sql_ids.push(row.get(0)?);
+            }
+        }
+    }
+    graph.csharp_objects(&classes, projects, &changed, &targets, &calls);
+    Ok(Some(Update::CSharp {
+        graph,
+        files,
+        sql_ids,
+    }))
+}

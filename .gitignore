@@ -2,6 +2,7 @@
 /target/
 /.work/
 /artifacts/
+__pycache__/
 
 # Local analysis databases and SQLite sidecar files
 *.sqlite
