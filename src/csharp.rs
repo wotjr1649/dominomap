@@ -1,0 +1,1360 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use tree_sitter::{Node, Parser};
+
+use crate::graph::Site;
+use crate::search::Span;
+
+mod evidence;
+mod guards;
+mod search;
+use evidence::{describe, result_target};
+
+pub(crate) type Types = BTreeMap<String, Class>;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Class {
+    pub fields: BTreeMap<String, String>,
+    pub bases: Vec<String>,
+    pub contract: bool,
+    pub channel: Option<String>,
+    pub controls: BTreeMap<String, Control>,
+    pub commands: BTreeMap<String, BTreeMap<String, Command>>,
+    pub methods: Vec<Method>,
+    // Another file can hold more of this class.
+    #[serde(skip)]
+    pub partial: bool,
+}
+
+// `global::Shop.Repo<Order>` names the type `Shop.Repo`.
+pub(crate) fn base_type(base: &str) -> &str {
+    base.split('<')
+        .next()
+        .unwrap_or(base)
+        .trim_start_matches("global::")
+}
+
+// The same type without its namespace.
+pub(crate) fn base_name(base: &str) -> &str {
+    let name = base_type(base);
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+// A wired control, or a declared button whose click another part may wire.
+fn declared(name: &str, control: &Control, fields: &BTreeMap<String, String>) -> bool {
+    !control.clicks.is_empty()
+        || fields
+            .get(name)
+            // `Button?` is still a button.
+            .map(|ty| ty.trim_end_matches('?'))
+            .is_some_and(|ty| ty.ends_with("Button") || ty.ends_with("ButtonItem"))
+}
+
+impl Class {
+    // Text assigned to a status field is an ordinary value, not a button name.
+    // Only the whole class shows which controls are buttons, so call this after
+    // every partial declaration is merged.
+    pub fn finish_controls(&mut self) {
+        let fields = &self.fields;
+        self.controls
+            .retain(|name, control| declared(name, control, fields));
+        self.drop_caption_writes();
+    }
+
+    // Another part can wire a control that this file does not declare, so its
+    // caption waits for the merge. A control declared here as something else
+    // than a button and not wired here goes now, so its text is never stored.
+    fn drop_declared_non_buttons(&mut self) {
+        let fields = &self.fields;
+        self.controls
+            .retain(|name, control| !fields.contains_key(name) || declared(name, control, fields));
+    }
+
+    // Setting a button's caption is not reported as a written value.
+    fn drop_caption_writes(&mut self) {
+        for method in &mut self.methods {
+            method.effects.retain(|effect| {
+                let Some((name, "Text" | "Caption")) =
+                    effect.target.trim_start_matches("this.").rsplit_once('.')
+                else {
+                    return true;
+                };
+                !self.controls.get(name).is_some_and(|control| {
+                    declared(name, control, &self.fields)
+                        && control
+                            .label
+                            .as_ref()
+                            .is_some_and(|(_, site)| site == &effect.site)
+                })
+            });
+        }
+    }
+
+    pub fn set_file(&mut self, file: &str) {
+        let fix = |site: &mut Site| {
+            if site.file != file {
+                site.file = file.to_owned();
+            }
+        };
+        for control in self.controls.values_mut() {
+            for (_, site) in control.label.iter_mut().chain(&mut control.clicks) {
+                fix(site);
+            }
+        }
+        for command in self
+            .commands
+            .values_mut()
+            .flat_map(|commands| commands.values_mut())
+        {
+            if let Some((_, site)) = &mut command.procedure {
+                fix(site);
+            }
+            for (_, _, site) in &mut command.bindings {
+                fix(site);
+            }
+        }
+        for method in &mut self.methods {
+            fix(&mut method.site);
+            for call in &mut method.calls {
+                fix(&mut call.site);
+            }
+            for effect in &mut method.effects {
+                fix(&mut effect.site);
+            }
+        }
+    }
+
+    // `other` is one file's part. Parts arrive in path order, so the caption of a
+    // button does not depend on what a refresh read again.
+    pub fn merge(&mut self, mut other: Self) {
+        other.drop_caption_writes();
+        for (name, part) in std::mem::take(&mut other.controls) {
+            let own = declared(&name, &part, &other.fields);
+            let control = self.controls.entry(name).or_default();
+            if part.label.is_some() && (own || !control.own_label) {
+                control.label = part.label;
+                control.own_label = own;
+            }
+            control.clicks.extend(part.clicks);
+        }
+        self.fields.extend(other.fields);
+        self.bases.extend(other.bases);
+        self.contract |= other.contract;
+        self.channel = other.channel.or_else(|| self.channel.take());
+        for (adapter, commands) in other.commands {
+            let target = self.commands.entry(adapter).or_default();
+            for (kind, command) in commands {
+                target.entry(kind).or_default().merge(command);
+            }
+        }
+        self.methods.extend(other.methods);
+        for call in self.methods.iter_mut().flat_map(|m| &mut m.calls) {
+            for (ty, field) in call.arg_types.iter_mut().zip(&call.arg_fields) {
+                if ty.is_none() {
+                    *ty = field
+                        .as_ref()
+                        .and_then(|name| self.fields.get(name).cloned());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Control {
+    pub label: Option<(String, Site)>,
+    // The label comes from a part that declares or wires this control.
+    #[serde(skip)]
+    own_label: bool,
+    // One entry per registration. An empty name is an expression not followed.
+    // Older facts stored a single `click`, which is read as none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clicks: Vec<(String, Site)>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Command {
+    pub procedure: Option<(String, Site)>,
+    pub stored: bool,
+    pub ambiguous: bool,
+    #[serde(default)]
+    pub bindings: Vec<(String, String, Site)>,
+}
+
+impl Command {
+    fn merge(&mut self, other: Self) {
+        self.ambiguous |= other.ambiguous
+            || matches!(
+                (&self.procedure, &other.procedure),
+                (Some((left, _)), Some((right, _))) if left != right
+            );
+        self.stored |= other.stored;
+        self.bindings.extend(other.bindings);
+        if other.procedure.is_some() {
+            self.procedure = other.procedure;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(crate) enum RowState {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Method {
+    pub name: String,
+    pub site: Site,
+    pub params: Vec<String>,
+    #[serde(default)]
+    pub param_names: Vec<String>,
+    #[serde(default)]
+    pub inheritable: bool,
+    #[serde(default)]
+    pub constructor: bool,
+    // A constructor that takes nothing, writes nothing and only constructs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    pub operation: bool,
+    pub calls: Vec<Call>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Effect {
+    // Written inside a lambda or local function, which may not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    pub site: Site,
+    pub target: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Call {
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub construction: bool,
+    // Made inside a lambda or local function, which may not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    pub receiver: String,
+    pub local_type: Option<String>,
+    pub name: String,
+    pub arity: usize,
+    pub first_argument: Option<String>,
+    pub arg_types: Vec<Option<String>>,
+    pub state: Option<RowState>,
+    pub forwards: bool,
+    pub site: Site,
+    arg_fields: Vec<Option<String>>,
+}
+
+fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
+}
+
+fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    children(node).find(|n| n.kind() == kind)
+}
+
+fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    &source[node.byte_range()]
+}
+
+fn field<'s>(node: Node<'_>, key: &str, source: &'s str) -> &'s str {
+    node.child_by_field_name(key)
+        .map_or("", |n| text(n, source))
+}
+
+fn attribute(node: Node<'_>, name: &str, source: &str) -> bool {
+    children(node)
+        .filter(|n| n.kind() == "attribute_list")
+        .flat_map(children)
+        .filter(|n| n.kind() == "attribute")
+        .any(|n| {
+            let qualified = field(n, "name", source);
+            let short = qualified.rsplit('.').next().unwrap_or_default();
+            short.strip_suffix("Attribute").unwrap_or(short) == name
+        })
+}
+
+fn variables(decl: Node<'_>, source: &str, names: &mut BTreeMap<String, String>) {
+    let ty = field(decl, "type", source);
+    for v in children(decl).filter(|n| n.kind() == "variable_declarator") {
+        let ty = if ty == "var" {
+            let Some(new) = child(v, "object_creation_expression") else {
+                continue;
+            };
+            field(new, "type", source)
+        } else {
+            ty
+        };
+        names.insert(field(v, "name", source).into(), ty.into());
+    }
+}
+
+fn handler<'s>(rhs: Node<'_>, source: &'s str) -> Option<&'s str> {
+    let target = if rhs.kind() == "object_creation_expression" {
+        let args = rhs.child_by_field_name("arguments")?;
+        child(args, "argument")?.named_child(0)?
+    } else {
+        rhs
+    };
+    if !matches!(target.kind(), "identifier" | "member_access_expression") {
+        return None;
+    }
+    Some(text(target, source).trim_start_matches("this."))
+}
+
+// The inline body of an event registration, with the name its method takes.
+fn click_lambda<'a>(node: Node<'a>, source: &str) -> Option<(String, Node<'a>)> {
+    let lhs = field(node, "left", source).trim_start_matches("this.");
+    let mut rhs = node.child_by_field_name("right")?;
+    if rhs.kind() == "object_creation_expression" {
+        let args = rhs.child_by_field_name("arguments")?;
+        rhs = child(args, "argument")?.named_child(0)?;
+    }
+    matches!(
+        rhs.kind(),
+        "lambda_expression" | "anonymous_method_expression"
+    )
+    .then(|| {
+        let line = node.start_position().row + 1;
+        (format!("{lhs} lambda at line {line}"), rhs)
+    })
+}
+
+fn body_of(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("body")
+        .or_else(|| child(node, "block"))
+}
+
+fn local_functions(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+    if node.kind() == "local_function_statement" {
+        names.insert(field(node, "name", source).into());
+    }
+    for part in children(node) {
+        local_functions(part, source, names);
+    }
+}
+
+// `Load<Order>` calls the method named `Load`.
+fn simple_name<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    if node.kind() == "generic_name" {
+        child(node, "identifier").map_or("", |name| text(name, source))
+    } else {
+        text(node, source)
+    }
+}
+
+fn conditional_access(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() != "conditional_access_expression" {
+        node = node.parent()?;
+    }
+    Some(node)
+}
+
+fn assignment(node: Node<'_>, source: &str, site: Site, nested: bool, class: &mut Class) {
+    let lhs = field(node, "left", source).trim_start_matches("this.");
+    let Some((receiver, property)) = lhs.rsplit_once('.') else {
+        return;
+    };
+    if receiver.contains(['[', '(', '"']) {
+        return;
+    }
+    let Some(rhs) = node.child_by_field_name("right") else {
+        return;
+    };
+    let value = text(rhs, source);
+    let literal = || {
+        if rhs.kind() != "string_literal" || child(rhs, "escape_sequence").is_some() {
+            return None;
+        }
+        value.strip_prefix('"')?.strip_suffix('"')
+    };
+
+    if matches!(property, "Click" | "ItemClick") && field(node, "operator", source) == "+=" {
+        let name = match click_lambda(node, source) {
+            Some((name, _)) => name,
+            None => handler(rhs, source).unwrap_or_default().into(),
+        };
+        let control = class.controls.entry(receiver.into()).or_default();
+        control.clicks.push((name, site));
+    } else if matches!(property, "Text" | "Caption")
+        // A lambda can change a caption later. The declared one names the button.
+        && !nested
+        // `+=` adds to a caption. It does not name the button.
+        && field(node, "operator", source) == "="
+        && let Some(label) = literal()
+    {
+        let control = class.controls.entry(receiver.into()).or_default();
+        control.label = Some((
+            label.into(),
+            Site::new(&site.file, rhs.start_position().row + 1),
+        ));
+    } else if let Some((adapter, kind)) = receiver.rsplit_once('.')
+        && matches!(
+            kind,
+            "InsertCommand" | "UpdateCommand" | "DeleteCommand" | "SelectCommand"
+        )
+    {
+        let command = class
+            .commands
+            .entry(adapter.into())
+            .or_default()
+            .entry(kind.into())
+            .or_default();
+        match property {
+            "CommandType" => {
+                let stored = value == "CommandType.StoredProcedure"
+                    || value.ends_with(".CommandType.StoredProcedure");
+                command.ambiguous |= !stored;
+                command.stored = stored;
+            }
+            "CommandText" => {
+                let target = literal();
+                command.merge(Command {
+                    procedure: target.map(|proc| (proc.into(), site)),
+                    ambiguous: target.is_none(),
+                    ..Command::default()
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Flow {
+    fresh_table: bool,
+    state: Option<RowState>,
+    forwards: bool,
+}
+
+#[derive(Clone)]
+struct Local {
+    ty: Option<String>,
+    flow: Flow,
+}
+
+// One written call: `a.B(x)`, `new T(x)` or a constructor initializer.
+struct Callee<'s, 't> {
+    node: Node<'t>,
+    written: Node<'t>,
+    construction: bool,
+    receiver: &'s str,
+    local_type: Option<String>,
+    name: &'s str,
+    target: Option<Node<'t>>,
+}
+
+struct Body<'s, 'c> {
+    file: &'s str,
+    source: &'s str,
+    class: &'c mut Class,
+    locals: BTreeMap<String, Local>,
+    calls: Vec<Call>,
+    effects: Vec<Effect>,
+    local_functions: BTreeSet<String>,
+    // Inside any lambda or local function.
+    nested: bool,
+    // Inside one that is not known to run.
+    deferred: bool,
+}
+
+fn argument_value(arg: Node<'_>) -> Option<Node<'_>> {
+    children(arg).last()
+}
+
+fn positional(arg: Node<'_>, source: &str) -> bool {
+    arg.child_by_field_name("name").is_none()
+        && !["ref", "out", "in"].iter().any(|modifier| {
+            text(arg, source)
+                .strip_prefix(modifier)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+}
+
+fn receiver_name<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
+    match node.kind() {
+        "identifier" => Some(text(node, source)),
+        "member_access_expression" | "element_access_expression" => {
+            receiver_name(node.child_by_field_name("expression")?, source)
+        }
+        _ => None,
+    }
+}
+
+impl Body<'_, '_> {
+    // Order within one method, including multiple occurrences on the same line.
+    // This records source evidence, not a claim that any branch executed.
+    fn context(&self, node: Node<'_>, description: String) -> String {
+        let order = self.calls.len() + self.effects.len() + 1;
+        let mut parts = vec![format!("#{order:03} {description}")];
+        if self.deferred {
+            parts.push("inside a lambda or local function".into());
+        }
+        parts.extend(guards::conditions(node, self.source));
+        parts.join(" | ")
+    }
+
+    fn effect(&mut self, node: Node<'_>, target: String, description: String) {
+        self.effects.push(Effect {
+            deferred: self.deferred,
+            site: Site::new(self.file, node.start_position().row + 1),
+            target,
+            reason: self.context(node, description),
+        });
+    }
+
+    fn field_name(&self, node: Node<'_>) -> Option<String> {
+        let value = text(node, self.source);
+        match node.kind() {
+            "identifier" if !self.locals.contains_key(value) => Some(value.into()),
+            "member_access_expression" if field(node, "expression", self.source) == "this" => {
+                Some(field(node, "name", self.source).into())
+            }
+            _ => None,
+        }
+    }
+
+    fn type_of(&self, node: Node<'_>) -> Option<String> {
+        let src = self.source;
+        let ty = match node.kind() {
+            "identifier" => {
+                if let Some(local) = self.locals.get(text(node, src)) {
+                    return local.ty.clone();
+                }
+                return self.class.fields.get(text(node, src)).cloned();
+            }
+            "object_creation_expression" | "cast_expression" => field(node, "type", src),
+            "string_literal" | "verbatim_string_literal" | "raw_string_literal" => "string",
+            "character_literal" => "char",
+            "boolean_literal" => "bool",
+            "integer_literal" => match text(node, src).trim_end_matches(['l', 'L', 'u', 'U']) {
+                digits
+                    if digits.len() == text(node, src).len() && digits.parse::<i32>().is_ok() =>
+                {
+                    "int"
+                }
+                digits if text(node, src)[digits.len()..].eq_ignore_ascii_case("l") => "long",
+                digits if text(node, src)[digits.len()..].eq_ignore_ascii_case("u") => "uint",
+                digits
+                    if ["ul", "lu"]
+                        .iter()
+                        .any(|s| text(node, src)[digits.len()..].eq_ignore_ascii_case(s)) =>
+                {
+                    "ulong"
+                }
+                _ => return None,
+            },
+            "real_literal" => match text(node, src).as_bytes().last()? {
+                b'f' | b'F' => "float",
+                b'm' | b'M' => "decimal",
+                _ => "double",
+            },
+            "invocation_expression" => return self.filtered_rows(node).map(|(ty, _)| ty),
+            _ => {
+                return self
+                    .field_name(node)
+                    .and_then(|name| self.class.fields.get(&name).cloned());
+            }
+        };
+        (!ty.is_empty()).then(|| ty.to_owned())
+    }
+
+    fn filtered_rows(&self, node: Node<'_>) -> Option<(String, RowState)> {
+        if node.kind() != "invocation_expression" {
+            return None;
+        }
+        let src = self.source;
+        let func = node.child_by_field_name("function")?;
+        let receiver = func.child_by_field_name("expression")?;
+        let ty = self.type_of(receiver)?;
+        let short_ty = ty.rsplit('.').next()?;
+        let args: Vec<_> = children(node.child_by_field_name("arguments")?)
+            .filter(|n| n.kind() == "argument")
+            .collect();
+        if !args.iter().all(|a| positional(*a, src)) {
+            return None;
+        }
+        let (out_ty, flag, state_type) = match (field(func, "name", src), short_ty, &args[..]) {
+            ("GetChanges", "DataTable" | "DataSet", [state]) => {
+                (ty, argument_value(*state)?, "DataRowState.")
+            }
+            ("Select", "DataTable", [_, _, state]) => (
+                "DataRow[]".into(),
+                argument_value(*state)?,
+                "DataViewRowState.",
+            ),
+            _ => return None,
+        };
+        let name = text(flag, src);
+        let name = name.strip_prefix("System.Data.").unwrap_or(name);
+        let state = match name.strip_prefix(state_type)? {
+            "Added" => RowState::Added,
+            "Modified" | "ModifiedCurrent" | "ModifiedOriginal" => RowState::Modified,
+            "Deleted" => RowState::Deleted,
+            _ => return None,
+        };
+        Some((out_ty, state))
+    }
+
+    fn new_flow(&self, value: Node<'_>) -> Flow {
+        let empty_table = value.kind() == "object_creation_expression"
+            && matches!(
+                field(value, "type", self.source).rsplit('.').next(),
+                Some("DataTable")
+            )
+            && value.child_by_field_name("initializer").is_none();
+        Flow {
+            fresh_table: empty_table,
+            state: self.filtered_rows(value).map(|(_, state)| state),
+            forwards: false,
+        }
+    }
+
+    fn forget(&mut self, name: &str) {
+        if let Some(local) = self.locals.get_mut(name) {
+            local.flow = Flow::default();
+        }
+    }
+
+    fn forget_all(&mut self) {
+        for local in self.locals.values_mut() {
+            local.flow = Flow::default();
+        }
+    }
+
+    fn parameters(&mut self, node: Node<'_>) {
+        let Some(list) = node.child_by_field_name("parameters") else {
+            return;
+        };
+        let named: Vec<_> = if list.kind() == "implicit_parameter" {
+            vec![(text(list, self.source), "")]
+        } else {
+            children(list)
+                .filter(|p| p.kind() == "parameter")
+                .map(|p| (field(p, "name", self.source), field(p, "type", self.source)))
+                .collect()
+        };
+        for (name, ty) in named {
+            let local = Local {
+                ty: Some(ty.into()),
+                flow: Flow::default(),
+            };
+            self.locals.insert(name.into(), local);
+        }
+    }
+
+    // Follow a body that runs later, if at all, without keeping its row states.
+    fn later(&mut self, node: Node<'_>) {
+        self.forget_all();
+        let locals = self.locals.clone();
+        let outer = (self.nested, self.deferred);
+        (self.nested, self.deferred) = (true, true);
+        self.parameters(node);
+        if let Some(body) = body_of(node) {
+            self.visit(body);
+        }
+        (self.nested, self.deferred) = outer;
+        self.locals = locals;
+    }
+
+    // An inline handler is a method of its own, reached only through its button.
+    fn lambda_handler(&mut self, name: String, lambda: Node<'_>) {
+        let mut walk = Body {
+            file: self.file,
+            source: self.source,
+            class: &mut *self.class,
+            locals: self.locals.clone(),
+            calls: Vec::new(),
+            effects: Vec::new(),
+            local_functions: self.local_functions.clone(),
+            nested: true,
+            deferred: false,
+        };
+        walk.forget_all();
+        walk.parameters(lambda);
+        if let Some(body) = body_of(lambda) {
+            walk.visit(body);
+        }
+        let method = Method {
+            name,
+            site: Site::new(walk.file, lambda.start_position().row + 1),
+            params: Vec::new(),
+            param_names: Vec::new(),
+            inheritable: false,
+            constructor: false,
+            setup: false,
+            effects: walk.effects,
+            operation: false,
+            calls: walk.calls,
+        };
+        self.class.methods.push(method);
+    }
+
+    fn invocation(&mut self, node: Node<'_>) {
+        let src = self.source;
+        let construction = node.kind() == "object_creation_expression";
+        let Some(f) = node.child_by_field_name(if construction { "type" } else { "function" })
+        else {
+            return;
+        };
+        let Some(arguments) = node.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut target = None;
+        let mut written = node;
+        let (receiver, local_type, name) = match f.kind() {
+            _ if construction => {
+                if !matches!(f.kind(), "identifier" | "qualified_name") {
+                    return;
+                }
+                let ty = text(f, src);
+                (ty, Some(ty.to_owned()), ty.rsplit('.').next().unwrap())
+            }
+            "member_access_expression" | "member_binding_expression" => {
+                // `a?.B()` keeps its receiver on the enclosing access.
+                let value = if f.kind() == "member_binding_expression" {
+                    conditional_access(f).and_then(|access| {
+                        written = access;
+                        access.child_by_field_name("condition")
+                    })
+                } else {
+                    f.child_by_field_name("expression")
+                };
+                let (Some(value), Some(called)) = (value, f.child_by_field_name("name")) else {
+                    return;
+                };
+                target = Some(value);
+                let receiver = text(value, src);
+                let bare = receiver.strip_prefix("this.").unwrap_or(receiver);
+                let ty = if receiver == bare && value.kind() == "identifier" {
+                    self.locals
+                        .get(bare)
+                        .map(|local| local.ty.clone().unwrap_or_default())
+                } else if value.kind() == "object_creation_expression" {
+                    self.type_of(value)
+                } else {
+                    None
+                };
+                (bare, ty, simple_name(called, src))
+            }
+            "identifier" | "generic_name" if !self.locals.contains_key(simple_name(f, src)) => {
+                let name = simple_name(f, src);
+                if self.local_functions.contains(name) {
+                    // Its body is followed where it is declared.
+                    self.forget_all();
+                    return;
+                }
+                ("this", None, name)
+            }
+            _ => return,
+        };
+        self.record(
+            Callee {
+                node,
+                written,
+                construction,
+                receiver,
+                local_type,
+                name,
+                target,
+            },
+            arguments,
+        );
+    }
+
+    // `base(...)` and `this(...)` run before the body, after their arguments.
+    fn initializer(&mut self, node: Node<'_>, class: &str) {
+        let Some(arguments) = child(node, "argument_list") else {
+            return;
+        };
+        self.visit(arguments);
+        let this = node
+            .children(&mut node.walk())
+            .any(|part| part.kind() == "this");
+        // Another part can name the base class, so the graph chooses it.
+        let (receiver, name) = if this {
+            ("this", class)
+        } else {
+            ("base", "base")
+        };
+        self.record(
+            Callee {
+                node,
+                written: node,
+                construction: true,
+                receiver,
+                local_type: None,
+                name,
+                target: None,
+            },
+            arguments,
+        );
+    }
+
+    fn record(&mut self, callee: Callee<'_, '_>, arguments: Node<'_>) {
+        let Callee {
+            node,
+            written,
+            construction,
+            receiver,
+            local_type,
+            name,
+            target,
+        } = callee;
+        let src = self.source;
+        let site = Site::new(self.file, node.start_position().row + 1);
+        let args: Vec<_> = children(arguments)
+            .filter(|a| a.kind() == "argument")
+            .collect();
+        let first = args.first().copied().and_then(argument_value);
+        if name == "Add"
+            && let Some(command) = receiver.strip_suffix(".Parameters")
+            && let Some((adapter, kind)) = command.rsplit_once('.')
+            && matches!(
+                kind,
+                "InsertCommand" | "UpdateCommand" | "DeleteCommand" | "SelectCommand"
+            )
+            && let [param, _, _, column] = args.as_slice()
+            && let Some(key) = evidence::binding_name(*column, src, false)
+            && let Some(parameter) = evidence::binding_name(*param, src, true)
+        {
+            self.class
+                .commands
+                .entry(adapter.into())
+                .or_default()
+                .entry(kind.into())
+                .or_default()
+                .bindings
+                .push((key, parameter, site));
+            return;
+        }
+        let first_argument = first
+            .filter(|a| a.kind() == "identifier")
+            .map(|a| text(a, src));
+        let flow = first_argument
+            .and_then(|name| self.locals.get(name))
+            .map(|local| &local.flow);
+        let ordered_args = args.iter().all(|a| positional(*a, src));
+        let simple_call = ordered_args
+            && args.iter().skip(1).all(|a| {
+                argument_value(*a)
+                    .is_some_and(|v| v.kind() == "identifier" || v.kind().ends_with("_literal"))
+            });
+        let state = simple_call
+            .then(|| {
+                flow.and_then(|f| f.state)
+                    .or_else(|| first.and_then(|a| self.filtered_rows(a).map(|(_, s)| s)))
+            })
+            .flatten();
+        // A constructor initializer starts with its colon.
+        let mut expression = describe(written, src).trim_start_matches(':').to_owned();
+        if let Some(result) = result_target(written, src) {
+            expression.push_str(&format!(" -> {result}"));
+        }
+        let receiver_label = target
+            .map(|value| describe(value, src).trim_start_matches("this.").to_owned())
+            .unwrap_or_else(|| receiver.to_owned());
+        self.calls.push(Call {
+            context: self.context(node, expression),
+            construction,
+            deferred: self.deferred,
+            receiver: receiver_label,
+            local_type,
+            name: name.into(),
+            arity: args.len(),
+            first_argument: first_argument.map(str::to_owned),
+            arg_types: args
+                .iter()
+                .map(|a| {
+                    if ordered_args {
+                        argument_value(*a).and_then(|v| self.type_of(v))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            arg_fields: args
+                .iter()
+                .map(|a| {
+                    if ordered_args {
+                        argument_value(*a).and_then(|v| self.field_name(v))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            state,
+            forwards: simple_call && flow.is_some_and(|f| f.forwards),
+            site,
+        });
+
+        // Keep state evidence for locally created tables and explicit filtered copies.
+        // Other calls can mutate or retain table references.
+        if self.filtered_rows(node).is_some() {
+            return;
+        }
+        if name == "Add" {
+            if let Some(table) = receiver.strip_suffix(".Rows") {
+                if let Some(local) = self.locals.get_mut(table)
+                    && local.flow.fresh_table
+                {
+                    local.flow.state = Some(RowState::Added);
+                } else {
+                    self.forget(table);
+                }
+                return;
+            }
+            if let Some(table) = receiver.strip_suffix(".Columns") {
+                if let Some(local) = self.locals.get_mut(table) {
+                    local.flow.forwards = false;
+                }
+                return;
+            }
+        }
+        if let Some(root) = target.and_then(|v| receiver_name(v, src)) {
+            self.forget(root);
+        }
+        for arg in args {
+            if let Some(root) = argument_value(arg).and_then(|v| receiver_name(v, src)) {
+                self.forget(root);
+            }
+        }
+    }
+
+    fn visit(&mut self, node: Node<'_>) {
+        let file = self.file;
+        let src = self.source;
+        let site = || Site::new(file, node.start_position().row + 1);
+        match node.kind() {
+            "block" => {
+                let outer: Vec<_> = self.locals.keys().cloned().collect();
+                for statement in children(node) {
+                    self.visit(statement);
+                }
+                self.locals
+                    .retain(|name, _| outer.binary_search(name).is_ok());
+                return;
+            }
+            "variable_declaration" => {
+                let declared = field(node, "type", src);
+                for decl in children(node).filter(|v| v.kind() == "variable_declarator") {
+                    let name = field(decl, "name", src);
+                    let value = children(decl).find(|n| {
+                        Some(*n) != decl.child_by_field_name("name")
+                            && n.kind() != "bracketed_argument_list"
+                    });
+                    let ty = if declared == "var" {
+                        value.and_then(|n| self.type_of(n))
+                    } else {
+                        Some(declared.into())
+                    };
+                    let flow = value.map_or_else(Flow::default, |n| self.new_flow(n));
+                    if let Some(value) = value {
+                        self.visit(value);
+                        if matches!(
+                            value.kind(),
+                            "element_access_expression" | "member_access_expression"
+                        ) {
+                            self.effect(
+                                decl,
+                                name.into(),
+                                format!("Read {} into {name}", describe(value, src)),
+                            );
+                        }
+                        if let Some(alias) = receiver_name(value, src) {
+                            self.forget(alias);
+                        }
+                    }
+                    self.locals.insert(name.into(), Local { ty, flow });
+                }
+                return;
+            }
+            "assignment_expression" => {
+                assignment(node, src, site(), self.nested, self.class);
+                if let (Some(lhs), Some(rhs)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    if field(node, "operator", src) == "+="
+                        && matches!(field(lhs, "name", src), "Click" | "ItemClick")
+                    {
+                        if let Some((name, lambda)) = click_lambda(node, src) {
+                            self.lambda_handler(name, lambda);
+                        }
+                        return;
+                    }
+                    let flow = self.new_flow(rhs);
+                    if lhs.kind() == "member_access_expression"
+                        && let Some(receiver) = lhs.child_by_field_name("expression")
+                        && receiver.kind() == "invocation_expression"
+                    {
+                        self.visit(receiver);
+                    }
+                    self.visit(rhs);
+                    let target = describe(lhs, src);
+                    if field(node, "operator", src) == "="
+                        && rhs.kind() != "object_creation_expression"
+                        && !target.ends_with(".SourceVersion")
+                        && !target.ends_with(".CommandText")
+                        && !target.ends_with(".CommandType")
+                    {
+                        let value = describe(rhs, src);
+                        self.effect(node, target.clone(), format!("Write {target} from {value}"));
+                    }
+                    if let Some(alias) = receiver_name(rhs, src) {
+                        self.forget(alias);
+                    }
+                    if lhs.kind() == "identifier" && field(node, "operator", src) == "=" {
+                        if let Some(local) = self.locals.get_mut(text(lhs, src)) {
+                            local.flow = flow;
+                        }
+                    } else if let Some(root) = receiver_name(lhs, src) {
+                        self.forget(root);
+                    }
+                    return;
+                }
+            }
+            "if_statement" => {
+                if let Some(condition) = node.child_by_field_name("condition") {
+                    self.visit(condition);
+                }
+                let before: BTreeMap<_, _> = self
+                    .locals
+                    .iter()
+                    .map(|(name, v)| (name.clone(), v.flow.clone()))
+                    .collect();
+                if let Some(then) = node.child_by_field_name("consequence") {
+                    self.visit(then);
+                }
+                let when_true: BTreeMap<_, _> = self
+                    .locals
+                    .iter_mut()
+                    .filter_map(|(name, v)| {
+                        before.get(name).map(|flow| {
+                            (name.clone(), std::mem::replace(&mut v.flow, flow.clone()))
+                        })
+                    })
+                    .collect();
+                self.locals.retain(|name, _| before.contains_key(name));
+                if let Some(otherwise) = node.child_by_field_name("alternative") {
+                    self.visit(otherwise);
+                }
+                self.locals.retain(|name, _| before.contains_key(name));
+                for (name, local) in &mut self.locals {
+                    if when_true.get(name) != Some(&local.flow) {
+                        local.flow = Flow::default();
+                    }
+                }
+                return;
+            }
+            "for_statement"
+            | "foreach_statement"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "switch_expression"
+            | "conditional_expression"
+            | "try_statement" => {
+                let outer: Vec<_> = self.locals.keys().cloned().collect();
+                self.forget_all();
+                for part in children(node) {
+                    self.visit(part);
+                    self.forget_all();
+                }
+                self.locals
+                    .retain(|name, _| outer.binary_search(name).is_ok());
+                return;
+            }
+            "return_statement" => {
+                if let Some(value) = children(node).find(|n| !n.is_extra()) {
+                    self.visit(value);
+                    if !self.deferred && value.kind() != "invocation_expression" {
+                        self.effect(
+                            node,
+                            "return".into(),
+                            format!("Return {}", describe(value, src)),
+                        );
+                    }
+                }
+                return;
+            }
+            "invocation_expression" | "object_creation_expression" => {
+                for part in children(node) {
+                    self.visit(part);
+                }
+                self.invocation(node);
+                return;
+            }
+            "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
+                self.later(node);
+                return;
+            }
+            _ => {}
+        }
+        for part in children(node) {
+            self.visit(part);
+        }
+    }
+}
+
+fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
+    class.contract |=
+        node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
+    class.partial |= children(node).any(|n| n.kind() == "modifier" && text(n, source) == "partial");
+    if let Some(list) = child(node, "base_list") {
+        for base in children(list) {
+            let name = text(base, source).replace(' ', "");
+            if let Some((ty, arg)) = name.split_once('<')
+                && ty.rsplit('.').next() == Some("ClientBase")
+            {
+                class.channel = arg.strip_suffix('>').map(str::to_owned);
+            }
+            class.bases.push(name);
+        }
+    }
+
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    for member in children(body).filter(|member| member.kind() == "field_declaration") {
+        if let Some(decl) = child(member, "variable_declaration") {
+            variables(decl, source, &mut class.fields);
+        }
+    }
+    for member in children(body).filter(|member| {
+        matches!(
+            member.kind(),
+            "method_declaration" | "constructor_declaration"
+        )
+    }) {
+        let mut locals = BTreeMap::new();
+        let mut params = Vec::new();
+        let mut param_names = Vec::new();
+        if let Some(list) = member.child_by_field_name("parameters") {
+            for p in children(list).filter(|p| p.kind() == "parameter") {
+                let ty = field(p, "type", source);
+                locals.insert(
+                    field(p, "name", source).into(),
+                    Local {
+                        ty: Some(ty.into()),
+                        flow: Flow {
+                            forwards: params.is_empty(),
+                            ..Flow::default()
+                        },
+                    },
+                );
+                params.push(ty.into());
+                param_names.push(field(p, "name", source).into());
+            }
+        }
+        let mut walk = Body {
+            file,
+            source,
+            class,
+            locals,
+            calls: Vec::new(),
+            effects: Vec::new(),
+            local_functions: BTreeSet::new(),
+            nested: false,
+            deferred: false,
+        };
+        if let Some(initializer) = child(member, "constructor_initializer") {
+            walk.initializer(initializer, field(member, "name", source));
+        }
+        if let Some(body) = member.child_by_field_name("body") {
+            local_functions(body, source, &mut walk.local_functions);
+            walk.visit(body);
+        }
+        let method = member.kind() == "method_declaration";
+        if method || !params.is_empty() || !walk.effects.is_empty() || !walk.calls.is_empty() {
+            let modifiers: Vec<_> = children(member)
+                .filter(|n| n.kind() == "modifier")
+                .map(|n| text(n, source))
+                .collect();
+            let setup = !method
+                && params.is_empty()
+                && walk.effects.is_empty()
+                && walk.calls.iter().all(|call| call.construction);
+            walk.class.methods.push(Method {
+                setup,
+                name: field(member, "name", source).into(),
+                site: Site::new(file, member.start_position().row + 1),
+                params,
+                param_names,
+                constructor: !method,
+                effects: walk.effects,
+                inheritable: method
+                    && !modifiers.contains(&"static")
+                    && modifiers
+                        .iter()
+                        .any(|m| matches!(*m, "public" | "protected" | "internal")),
+                calls: walk.calls,
+                operation: attribute(member, "OperationContract", source),
+            });
+        }
+    }
+}
+
+fn declarations(node: Node<'_>, ns: &str, file: &str, source: &str, types: &mut Types) {
+    let mut ns = ns.to_owned();
+    for decl in children(node) {
+        let name = field(decl, "name", source);
+        let qualified = if ns.is_empty() {
+            name.into()
+        } else {
+            format!("{ns}.{name}")
+        };
+        match decl.kind() {
+            "class_declaration" | "interface_declaration" => {
+                read_class(decl, file, source, types.entry(qualified).or_default());
+            }
+            "namespace_declaration" => {
+                if let Some(body) = decl.child_by_field_name("body") {
+                    declarations(body, &qualified, file, source, types);
+                }
+            }
+            "file_scoped_namespace_declaration" => {
+                ns = qualified;
+                declarations(decl, &ns, file, source, types);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn extract(file: &str, source: &str, types: &mut Types) -> Result<Vec<Span>> {
+    let mut parser = Parser::new();
+    parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into())?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| anyhow::anyhow!("Cannot parse {file}"))?;
+    ensure!(!tree.root_node().has_error(), "C# syntax error in {file}");
+    declarations(tree.root_node(), "", file, source, types);
+    // A class that is not partial is complete here, so only the text of its
+    // buttons is stored. A partial class is filtered again after its parts are
+    // merged.
+    for class in types.values_mut() {
+        if class.partial {
+            class.drop_declared_non_buttons();
+        } else {
+            class.finish_controls();
+        }
+    }
+    Ok(search::spans(tree.root_node(), source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_call_arguments_and_only_proven_row_states() -> Result<()> {
+        let mut types = Types::new();
+        extract(
+            "Form.cs",
+            r#"
+            partial class Form {
+                Adapter adapter;
+                void Send(DataTable rows) {
+                    adapter.Update(rows);
+                    var added = new DataTable();
+                    added.Rows.Add(1);
+                    Forward(added);
+                    var changed = rows.GetChanges(DataRowState.Modified);
+                    adapter.Update(changed);
+                    adapter.Update(rows.GetChanges(DataRowState.Deleted));
+                    adapter.Update(rows.Select("", "", DataViewRowState.ModifiedCurrent));
+                    var mixed = new DataTable();
+                    if (flag) mixed.Rows.Add(1);
+                    adapter.Update(mixed);
+                    Check(1, "label", true, new Parcel(), customer);
+                }
+            }
+        "#,
+            &mut types,
+        )?;
+        let mut designer = Types::new();
+        extract(
+            "Form.Designer.cs",
+            "partial class Form { Customer customer; }",
+            &mut designer,
+        )?;
+        types
+            .get_mut("Form")
+            .unwrap()
+            .merge(designer.remove("Form").unwrap());
+        let calls = &types["Form"].methods[0].calls;
+        let updates: Vec<_> = calls.iter().filter(|call| call.name == "Update").collect();
+        assert!(updates[0].forwards);
+        assert_eq!(updates[0].arg_types, [Some("DataTable".into())]);
+        assert_eq!(updates[1].state, Some(RowState::Modified));
+        assert_eq!(updates[2].state, Some(RowState::Deleted));
+        assert_eq!(updates[3].state, Some(RowState::Modified));
+        assert_eq!(updates[3].arg_types, [Some("DataRow[]".into())]);
+        assert_eq!(updates[4].state, None);
+        let forward = calls.iter().find(|call| call.name == "Forward").unwrap();
+        assert_eq!(forward.receiver, "this");
+        assert_eq!(forward.state, Some(RowState::Added));
+        let check = calls.iter().find(|call| call.name == "Check").unwrap();
+        assert_eq!(
+            check.arg_types,
+            ["int", "string", "bool", "Parcel", "Customer"].map(|ty| Some(ty.to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merges_partial_command_properties_without_hiding_conflicts() -> Result<()> {
+        let mut types = Types::new();
+        let mut generated = Types::new();
+        extract(
+            "Adapter.cs",
+            r#"
+            partial class Adapter {
+                void Wire() {
+                    adapter.InsertCommand.CommandType = CommandType.StoredProcedure;
+                    adapter.InsertCommand.CommandText = "dbo.Create";
+                    adapter.UpdateCommand.CommandType = CommandType.StoredProcedure;
+                }
+            }
+        "#,
+            &mut types,
+        )?;
+        extract(
+            "Generated.cs",
+            r#"
+            partial class Adapter {
+                void Init() {
+                    adapter.InsertCommand.CommandText = "dbo.Other";
+                    adapter.UpdateCommand.CommandText = "dbo.Edit";
+                    adapter.DeleteCommand.CommandType = CommandType.StoredProcedure;
+                    adapter.SelectCommand.CommandType = CommandType.StoredProcedure;
+                }
+            }
+        "#,
+            &mut generated,
+        )?;
+        let mut generated = generated.remove("Adapter").unwrap();
+        generated.set_file("Copy.cs");
+        types.get_mut("Adapter").unwrap().merge(generated);
+        let commands = &types["Adapter"].commands["adapter"];
+        assert_eq!(commands.len(), 4);
+        assert!(commands["InsertCommand"].ambiguous);
+        assert!(commands["UpdateCommand"].stored);
+        let (procedure, site) = commands["UpdateCommand"].procedure.as_ref().unwrap();
+        assert_eq!(procedure, "dbo.Edit");
+        assert_eq!(site.file, "Copy.cs");
+        Ok(())
+    }
+}

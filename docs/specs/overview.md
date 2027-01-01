@@ -4,17 +4,77 @@ dominomap will help developers follow a change across a desktop application and 
 
 ## Purpose
 
-| Question | Planned command |
-| --- | --- |
-| Which screens depend on this column? | `dominomap impact Orders.ShipDate` |
-| What happens when I cancel an order? | `dominomap trace CancelOrder` |
-| Where is shipping handled? | `dominomap find Shipping` |
+| Question | Command | Availability |
+| --- | --- | --- |
+| Which buttons use a table? | `dominomap impact Orders` | Order, inventory and shipping examples |
+| Which reads or writes can a button trigger? | `dominomap trace "주문 저장"` | Order, inventory and shipping examples |
+| What refreshes after a dialog closes? | `dominomap trace "배송 편집"` | Shipping example |
+| Which button reads a table named in a SQL string? | `dominomap impact StockLive` | Warehouse example |
+| Where is the save button defined? | `dominomap find "주문저장"` | Order example |
 
 ## Scope
 
 - Start with C#, T-SQL, WinForms and DevExpress WinForms v20.2 or later.
-- Follow buttons and menus through handlers, service calls and stored procedures to tables.
+- Follow buttons and menus through handlers, service calls and stored procedures to tables. Keep every handler registered for a click, including an inline lambda.
+- Follow calls inside lambdas and local functions as inferred links because the source does not show that they run.
+- If a receiver's type is unknown and a scanned method has the called name, record an unresolved step with the receiver and location. Leave out a call that matches no scanned method.
+- Keep each call site's arguments, branch conditions and early exits separate. Follow constructor arguments and the caller's return checks. Opening a dialog does not imply a click inside it.
+- Follow `base(...)` and `this(...)` initializers and the calls in their arguments, before the constructor body. A constructor that takes nothing, writes nothing and only creates objects is listed when something can be followed through it.
+- A `base(...)` call without a matching constructor is an unresolved step when a scanned constructor with the base's simple name could answer it: any such constructor if arguments are passed, otherwise a parameterless one. Other base calls add nothing, so a base outside the sources stays quiet.
+- Distinguish notification calls from state writes. Record the receiver and the source location without assuming delivery.
+- Follow procedure calls and identify the fixed parts of batches passed to `EXEC` or `sp_executesql`. Keep known and unknown targets from the same statement separate.
 - Search names, labels, comments and procedure headers. Match Korean text across spacing differences and show the original spelling.
+
+## Project structure
+
+The [multilingual design](../multilingual-architecture.md) describes proposed extension interfaces and evidence rules. The current implementation covers C# and T-SQL. Its [scale tests](../scale-benchmark.md) exercise a SQL-heavy synthetic workload.
+
+Every query reads and hashes the full content of each eligible file. File size, timestamps and other metadata never stand in for that check. [Up to eight threads](../scan-refresh.md#how-the-scan-works) share the work, counting the calling thread.
+
+Scan `.cs`, `.csproj` and `.sql` under the source root. Use literal `Compile Include` paths for project membership. SDK projects and projects without an explicit file list also include files under the nearest project directory. Shared files keep one context per project. Merge partial classes within that context. A button and its click handler can be in another part than its caption. A caption set in a file that declares or wires the button wins over one from another file. Among equals, the file that sorts last by path wins.
+
+The index stores button captions in the local database as plain text. In a partial class it also stores the captions of controls that the file does not declare, since only the merged class shows whether they are buttons. It does not store the caption of a control that the file declares with a type other than a button and does not wire to a click. Such a control wired only in another file loses its caption, menu items included.
+
+A project file must be well-formed enough to trust: one root, matching and closed tags, quoted attributes and closed comments, CDATA sections and processing instructions. The check does not validate entity references.
+
+Use direct `ProjectReference` paths to resolve cross-project calls. The [project tests](../../tests/projects.rs) show how adding a second reference can turn a single match into two inferred candidates. The scanner does not evaluate solution files, MSBuild imports, conditions, variables or wildcards.
+
+Without project files, treat C# files as one source-only project. When project files are present, keep C# files outside their membership searchable with project status `unverified`. Leave those files out of call paths.
+
+For edits and deletions limited to C# and project inputs, [select affected classes](../class-refresh.md) inside the old and new connected project groups. Identify classes by project and qualified type name. Refresh declarations that share a file or form one partial class together. Reconnect affected callers and use other required method declarations as read-only destinations. Reuse stored SQL declarations.
+
+Cache constructor call names, method names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed and listed base names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller. The same applies when a constructor that a `base(...)` call could answer to appears or disappears, or a constructor that only creates objects gains or loses something to follow.
+
+For eligible C# edits, [narrow the selected classes to methods](../method-refresh.md#method-selection). A body-only edit updates its outgoing links. A declaration change also rechecks callers of the old and new names, including unresolved calls and all overload candidates. SQLite stores possible receiver types and called names per method. Keep the class plan when declarations or evidence cannot be separated safely.
+
+For an unchanged ordinary caller, [rebind only calls to affected declarations](../fanout-refresh.md#call-selection). Preserve other calls in the same method, including calls on the same line. Share overload selections only for equivalent lookups within one refresh. Emit evidence and row state separately for each call.
+
+## Search and output
+
+All three commands share one local index. Ignore whitespace and ASCII letter case for matching. `find` accepts substrings and ranks exact names and labels before partial matches and documentation. For comments and procedure headers, cache ranges in the source and display only the matched words with their original spacing. Search hits establish locations only.
+
+`trace` requires a complete button label. `impact` accepts a complete table name with or without its schema. An ambiguous start requires a more specific name or `--at FILE:LINE` using the source-relative path and one-based line. A shared button can also be addressed as `"[App.csproj] Save"`.
+
+Each command prints a summary. With `--details`, one tab-separated table follows. Search rows show the match, kind, basis, project, file and line. Path rows show the endpoints, confidence, reason, file and line. Exclusion details go to standard error. A file that cannot be read or decoded, or a C# or project file that cannot be parsed, aborts the refresh and preserves the last successful index. Missing definitions appear as unresolved steps on the affected paths.
+
+A damaged SQL file does not abort the refresh. What could be read stays in the index, and the summary line of all three commands counts the rest as `unread SQL parts N`. With `--details`, standard error lists each part with its reason, file and line. The count covers every SQL file under the source root because a lost statement can belong to any path.
+
+## Local lists
+
+- `--exclude FILE` reads one root-relative path per line. A directory excludes its whole subtree. A file excludes only itself, including when it is a project file. To exclude a project directory, list the directory. Hidden directories, symbolic links and build or dependency directories are skipped automatically.
+- `--deployment TSV` reads three tab-separated columns in order. Supply a version or date, an executable name and a root-relative project path. The optional header is `version`, `executable`, `project`. A match shows the executable and list row. Missing entries stay unverified. The list does not filter results or change confidence.
+
+Both lists use UTF-8. Pass the same exclusion file to all three commands for a consistent scope.
+
+## SQL evidence
+
+Tree-sitter is the default SQL reader. Use `--sql-parser legacy` to select the legacy reader for comparison. Both readers use the same fact format and graph. The Tree-sitter grammar and checker come from the same v2.10.0 revision. The Tree-sitter reader uses `tree_check::dynamic_sql` to map literal batches and shares variable-flow analysis with the legacy reader. CI and the diagnostic example also call `tree_check::inspect`. A damaged statement does not trigger automatic reanalysis with the other reader. See the [SQL reader design](../sql-analysis.md).
+
+When a file has a syntax error, the Tree-sitter reader reads it again one `GO` batch at a time so the damage stays in its batch. Each damaged line is one unread part. A procedure that starts on or before that line in the same batch also shows it as an unresolved step, and a damaged `CREATE TABLE` still declares its table. The legacy reader has no syntax check and reports no unread parts.
+
+Use the execution line for a reconstructed dependency and list the lines that supplied the text. A unique direct reference is confirmed. Names assembled from literals or variables remain inferred. If an input supplies any part of an object name, report the gap without connecting the known prefix to a table.
+
+Keep the variable assignments of each branch together. A `WHILE` body may run any number of times, including none. A `SELECT` from rows, `UPDATE ... SET` or `FETCH ... INTO` may leave a variable unchanged, so keep its earlier value as one possibility. An assignment that cannot be read makes the variable unknown on that path. The prototype limits expansion to 8 MiB per expression, tracks up to 32 alternative variable states and handles nesting up to 24 levels. Beyond the state limit, keep only values shared by all paths.
 
 ## Out of scope
 
@@ -25,5 +85,5 @@ dominomap will help developers follow a change across a desktop application and 
 
 - Analyze source locally without building or running the target or sending its contents elsewhere.
 - Classify each link as confirmed, inferred or unresolved. Give a reason and a source location.
-- Summarize exclusions, failed reads and missing definitions. A missing caller cannot prove that code is unused.
+- Summarize exclusions, failed reads, unread SQL parts and missing definitions. A missing caller cannot prove that code is unused.
 - Keep deployment evidence separate from source evidence.

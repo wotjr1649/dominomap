@@ -1,0 +1,18 @@
+[package]
+name = "dominomap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Trace desktop UI events to SQL writes and back"
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tree-sitter = "0.27"
+tree-sitter-c-sharp = "0.25"
+tree-sitter-mssql = { git = "https://github.com/wotjr1649/tree-sitter-mssql.git", rev = "2e67699347a8e60c2d00314c09e3ae32c7089bde" }
+tree-check = { git = "https://github.com/wotjr1649/tree-sitter-mssql.git", rev = "2e67699347a8e60c2d00314c09e3ae32c7089bde" }
