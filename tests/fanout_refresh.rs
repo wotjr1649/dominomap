@@ -195,7 +195,7 @@ fn an_unresolved_local_call_can_switch_to_a_referenced_project() {
     fs::write(lib.join("Lib.csproj"), "<Project/>").unwrap();
     fs::write(
         lib.join("Hub.cs"),
-        "namespace Demo { class Hub { public void Read(int number) {} } }",
+        "namespace Demo { public class Hub { public void Read(int number) {} } }",
     )
     .unwrap();
     let local = "namespace Demo { class Hub { public void Read(string text) {} } }";

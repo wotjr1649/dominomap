@@ -19,6 +19,8 @@ use crate::{
 #[derive(Serialize, Deserialize)]
 pub(super) struct Links {
     pub(super) name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) public: bool,
     pub(super) usings: Vec<Using>,
     receivers: Vec<String>,
     bases: Vec<String>,
@@ -65,11 +67,15 @@ pub(super) fn summarize(types: &csharp::Types) -> Vec<Links> {
                         .map(|(_, ty)| ty.as_str()),
                 )
             };
+            let bases: Vec<_> = (class.bases.iter())
+                .map(|base| csharp::base_type(base))
+                .collect();
             Links {
                 name: owner.clone(),
+                public: class.public,
                 usings: class.usings.clone(),
                 receivers,
-                bases: distinct(class.bases.iter().map(|base| csharp::base_type(base))),
+                bases: distinct(bases.iter().map(String::as_str)),
                 statics: reachable(true),
                 inherited: reachable(false),
             }
@@ -197,7 +203,8 @@ pub(super) fn plan(
                 let (was, visible) = sees(project, target);
                 if was || visible {
                     inherited.push((id, to, from_derived));
-                    dirty[id] |= was != visible;
+                    // What this class shows others is another type now.
+                    changed[id] |= was != visible;
                 }
             }
         }

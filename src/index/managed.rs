@@ -1,5 +1,5 @@
 //! Select old and new project groups, then narrow the work to classes.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, Statement, params};
@@ -40,6 +40,9 @@ struct Names {
     typed: Vec<(String, String)>,
     // Calls as (class, receiver, method) that another part's member can type.
     open: Vec<(String, String, String)>,
+    // The file declares `InternalsVisibleTo`. Facts of an older reader lack
+    // this, which also shows that their other facts are old.
+    friend: bool,
 }
 
 fn names(types: &csharp::Types) -> Names {
@@ -81,7 +84,7 @@ fn names(types: &csharp::Types) -> Names {
                     .flat_map(|m| &m.calls)
                     .any(|call| call.construction && call.receiver == "base")
             })
-            .map(|(owner, _)| format!("base {}", owner.rsplit('.').next().unwrap_or(owner))),
+            .map(|(owner, _)| format!("base {}", csharp::base_name(owner))),
     );
     unknown.sort_unstable();
     unknown.dedup();
@@ -90,6 +93,7 @@ fn names(types: &csharp::Types) -> Names {
         unknown,
         typed,
         open,
+        friend: types.contains_key(csharp::FRIEND),
     }
 }
 
@@ -285,6 +289,9 @@ pub(super) fn update(
     let mut typed = HashSet::new();
     let mut open = Vec::new();
     let mut declared = Declarations::default();
+    let mut before_declared = Declarations::default();
+    let mut old_friends = old.friends().clone();
+    let mut friends = BTreeSet::new();
     let mut old_namespaces = HashSet::new();
     let mut namespaces = HashSet::new();
     let mut membership = Vec::new();
@@ -304,9 +311,16 @@ pub(super) fn update(
             let summary = &summaries[previous.get(path).unwrap_or(hash)];
             old_calls.extend(summary.calls.iter().cloned());
             old_names.extend(summary.names.declared.iter().cloned());
+            if summary.names.friend {
+                old_friends.extend(prior.iter().cloned());
+            }
             for links in &summary.links {
                 let namespace = namespace_of(&links.name);
                 old_namespaces.extend(prior.iter().map(|p| (p.clone(), namespace.to_owned())));
+            }
+            for project in prior {
+                let types = (summary.links.iter()).map(|links| (links.name.as_str(), links.public));
+                before_declared.add(project, types);
             }
         }
         if !owners.is_empty() {
@@ -314,12 +328,15 @@ pub(super) fn update(
             calls.extend(summary.calls.iter().cloned());
             names.extend(summary.names.declared.iter().cloned());
             unknown.extend(summary.names.unknown.iter().cloned());
+            if summary.names.friend {
+                friends.extend(owners.iter().cloned());
+            }
             for links in &summary.links {
                 let namespace = namespace_of(&links.name);
                 namespaces.extend(owners.iter().map(|p| (p.clone(), namespace.to_owned())));
             }
             for project in &owners {
-                let types = summary.links.iter().map(|links| links.name.as_str());
+                let types = (summary.links.iter()).map(|links| (links.name.as_str(), links.public));
                 declared.add(project, types);
                 let members = summary.names.typed.iter();
                 typed.extend(members.map(|(class, member)| (project.clone(), class, member)));
@@ -354,6 +371,25 @@ pub(super) fn update(
     // A namespace that appears or disappears changes what a dotted name or a
     // `using` target means, also where no declared type name changes.
     if old_namespaces != namespaces {
+        return Ok(None);
+    }
+    // So does one that a reference shows or hides, a type that other projects
+    // gain or lose sight of, and a new friend. Such edits are rare.
+    if before.is_some() {
+        let viewers: BTreeSet<_> = (old_namespaces.iter().chain(&namespaces))
+            .map(|(project, _)| project.clone())
+            .collect();
+        if before_declared.visible_namespaces(old, &viewers)
+            != declared.visible_namespaces(projects, &viewers)
+        {
+            return Ok(None);
+        }
+    }
+    let mut seeing = projects.clone();
+    for project in &friends {
+        seeing.befriend(project);
+    }
+    if before_declared.access_changed(&declared) || old_friends != *seeing.friends() {
         return Ok(None);
     }
     for (owners, (class, receiver, name)) in open {
@@ -440,7 +476,7 @@ pub(super) fn update(
                         .extend(types.keys().map(|name| (project.clone(), name.clone())));
                 }
             }
-            merge_types(&mut classes, path, &owners, types, &declared, projects);
+            merge_types(&mut classes, path, &owners, types, &declared, &seeing);
         }
     }
     for class in classes.values_mut() {
@@ -471,7 +507,7 @@ pub(super) fn update(
             }
         }
     }
-    graph.csharp_objects(&classes, projects, &changed, &targets, &calls, &names);
+    graph.csharp_objects(&classes, &seeing, &changed, &targets, &calls, &names);
     Ok(Some(Update::CSharp {
         graph,
         files,

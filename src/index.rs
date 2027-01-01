@@ -218,8 +218,8 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v9\0"),
-        "csproj" => sum.update(b"project-v2\0"),
+        "cs" => sum.update(b"evidence-v10\0"),
+        "csproj" => sum.update(b"project-v3\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v6\0"),
             sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v5\0"),
@@ -549,14 +549,21 @@ pub(crate) fn refresh(
     let mut sql = Vec::new();
     let mut sources = Vec::new();
     let mut declared = Declarations::default();
+    let mut friends = Vec::new();
     for (file, hash) in &paths {
         match &facts[hash] {
             Facts::Project(_) => {}
             Facts::Sql(objects) => sql.push((file.as_str(), objects)),
             Facts::CSharp(types) => {
                 let owners = projects.owners(file);
+                if types.contains_key(csharp::FRIEND) {
+                    friends.extend(owners.iter().cloned());
+                }
                 for project in &owners {
-                    declared.add(project, types.keys().map(String::as_str));
+                    let types = types
+                        .iter()
+                        .map(|(name, class)| (name.as_str(), class.public));
+                    declared.add(project, types);
                 }
                 if !owners.is_empty() {
                     sources.push((file, owners, types));
@@ -564,6 +571,10 @@ pub(crate) fn refresh(
             }
         }
     }
+    for project in &friends {
+        scan.projects.befriend(project);
+    }
+    let projects = &scan.projects;
     // As a partial refresh does, read these names from what each file wrote.
     let written = || sources.iter().flat_map(|(_, _, types)| types.iter());
     let constructed = constructions(written().map(|(_, class)| class));

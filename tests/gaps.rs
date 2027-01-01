@@ -1035,13 +1035,13 @@ fn check_competing_types(instance_side: &str) -> String {
     write(
         root,
         "Quiet/Child.cs",
-        "namespace Demo { class Child { static Child() { Warm(); } static void Warm() { } } }",
+        "namespace Demo { public class Child { static Child() { Warm(); } static void Warm() { } } }",
     );
     write(
         root,
         "Built/Child.cs",
         &format!(
-            "namespace Demo {{ class Child {{ {instance_side} static void Warm() {{ }} void Load() {{ }} }} }}"
+            "namespace Demo {{ public class Child {{ {instance_side} static void Warm() {{ }} void Load() {{ }} }} }}"
         ),
     );
     ok(root, &["trace", "Open"]);

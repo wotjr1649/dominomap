@@ -77,6 +77,7 @@ fn declarations_match(left: &Method, right: &Method) -> bool {
         && left.param_names == right.param_names
         && left.inheritable == right.inheritable
         && left.is_static == right.is_static
+        && left.access == right.access
 }
 
 // What lookup reads besides method names.
@@ -216,6 +217,8 @@ pub(super) fn narrow(
             }
             let calls: Option<Calls> = serde_json::from_slice(&summaries[file.hash].method_calls)?;
             let Some(calls) = calls else { continue };
+            // Every name that a call judged again can mean.
+            let mut looked = HashSet::new();
             for (owner, methods) in calls {
                 let links = &summaries[file.hash].links;
                 let usings = (links.iter().find(|links| links.name == owner))
@@ -224,9 +227,10 @@ pub(super) fn narrow(
                     .entry(owner.clone())
                     .or_insert_with(|| vec![false; methods.len()]);
                 for (slot, uses) in selected.iter_mut().zip(methods) {
-                    for (written, name) in uses {
-                        for ty in candidates(namespace_of(&owner), usings, &written) {
-                            let renamed = names.get(&ty).and_then(|m| m.get(&name));
+                    let mut again = false;
+                    for (written, name) in &uses {
+                        for ty in candidates(namespace_of(&owner), usings, written) {
+                            let renamed = names.get(&ty).and_then(|m| m.get(name));
                             let targets: Vec<_> = (renamed.into_iter())
                                 .chain(removed_types.get(&ty))
                                 .flatten()
@@ -234,6 +238,7 @@ pub(super) fn narrow(
                             for project in &file.owners {
                                 if targets.iter().any(|t| projects.references(project, t)) {
                                     *slot = true;
+                                    again = true;
                                     if !keep_file {
                                         changed
                                             .rebind
@@ -243,6 +248,11 @@ pub(super) fn narrow(
                                     }
                                 }
                             }
+                        }
+                    }
+                    if again && !keep_file {
+                        for (written, _) in &uses {
+                            looked.extend(candidates(namespace_of(&owner), usings, written));
                         }
                     }
                 }
@@ -258,7 +268,9 @@ pub(super) fn narrow(
                 }
             }
             if !keep_file {
-                plan.limit_receivers(i, files, summaries, |ty| names.contains_key(ty));
+                // The graph looks up each such call in full, so all that it
+                // can reach is read, not only the types that changed.
+                plan.limit_receivers(i, files, summaries, |ty| looked.contains(ty));
             }
         }
         // Deleted declarations still require node reconciliation, even if

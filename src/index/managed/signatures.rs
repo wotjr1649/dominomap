@@ -6,13 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    csharp::{Class, Method, Types, lookup::Using},
+    csharp::{Access, Class, Method, Types, lookup::Using},
     graph::Site,
 };
 
 #[derive(Serialize, Deserialize)]
 struct Declaration {
     bases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extends: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    public: bool,
     contract: bool,
     channel: Option<String>,
     methods: Vec<Signature>,
@@ -43,6 +47,8 @@ struct Signature {
     inheritable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_static: bool,
+    #[serde(default, skip_serializing_if = "Access::is_open")]
+    access: Access,
     operation: bool,
 }
 
@@ -62,6 +68,7 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
                     is_static: m.is_static,
+                    access: m.access,
                     operation: m.operation,
                 })
                 .collect();
@@ -78,6 +85,8 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                 name,
                 Declaration {
                     bases: class.bases.clone(),
+                    extends: class.extends.clone(),
+                    public: class.public,
                     contract: class.contract,
                     channel: class.channel.clone(),
                     methods,
@@ -112,6 +121,7 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
                     is_static: m.is_static,
+                    access: m.access,
                     operation: m.operation,
                     calls: Vec::new(),
                     effects: Vec::new(),
@@ -121,6 +131,8 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                 name,
                 Class {
                     bases: class.bases,
+                    extends: class.extends,
+                    public: class.public,
                     contract: class.contract,
                     channel: class.channel,
                     methods,

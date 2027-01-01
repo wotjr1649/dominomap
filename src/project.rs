@@ -8,6 +8,9 @@ pub(crate) struct Project {
     sdk: bool,
     compiles: Vec<String>,
     references: Vec<String>,
+    // It opens its internal types to another assembly.
+    #[serde(default)]
+    friends: bool,
 }
 
 // Read literal start tags and attributes without expanding MSBuild expressions.
@@ -73,6 +76,11 @@ pub(crate) fn extract(mut source: &str) -> Result<Project> {
         match name {
             "Project" => project.sdk |= value("Sdk").is_some(),
             "Sdk" => project.sdk = true,
+            "InternalsVisibleTo" => project.friends = true,
+            "AssemblyAttribute" => {
+                project.friends |=
+                    value("Include").is_some_and(|to| to.contains("InternalsVisibleTo"));
+            }
             "Compile" | "ProjectReference" => {
                 if let Some(value) = value("Include") {
                     let items = if name == "Compile" {
@@ -150,17 +158,22 @@ fn include(directory: &str, value: &str) -> Option<String> {
     (!parts.is_empty()).then(|| path_key(&parts.join("/")))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Projects {
     directories: BTreeMap<String, Vec<(String, bool)>>,
     explicit: BTreeMap<String, BTreeSet<String>>,
     references: BTreeMap<String, BTreeSet<String>>,
+    // Projects that declare `InternalsVisibleTo`.
+    friends: BTreeSet<String>,
 }
 
 impl Projects {
     pub fn new(manifests: BTreeMap<String, Project>) -> Self {
         let mut projects = Self::default();
         for (id, project) in manifests {
+            if project.friends {
+                projects.friends.insert(id.clone());
+            }
             let directory = parent(&id);
             projects
                 .directories
@@ -221,6 +234,22 @@ impl Projects {
                 .references
                 .get(from)
                 .is_some_and(|refs| refs.contains(&path_key(to)))
+    }
+
+    // A source file declares `InternalsVisibleTo`, as a project file can.
+    pub fn befriend(&mut self, id: &str) {
+        self.friends.insert(id.to_owned());
+    }
+
+    pub fn friends(&self) -> &BTreeSet<String> {
+        &self.friends
+    }
+
+    // Whether `viewer` can name a type that `owner` declares. A friend is not
+    // matched to its name, so a link to its internal type stays inferred.
+    pub fn shows(&self, viewer: &str, owner: &str, public: bool) -> bool {
+        self.references(viewer, owner)
+            && (public || viewer == owner || self.friends.contains(owner))
     }
 
     pub(crate) fn links(&self) -> impl Iterator<Item = (String, &str)> {

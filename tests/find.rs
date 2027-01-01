@@ -270,7 +270,11 @@ fn project_paths_preserve_spelling_but_resolve_different_case_on_windows() {
     )
     .unwrap();
     fs::write(root.join("Page.cs"),r#"class Page { Api api; void Init(){ this.go.Text="Run"; this.go.Click+=Click; } void Click(){ api.Open(); } }"#).unwrap();
-    fs::write(root.join("Api.cs"), "class Api { public void Open() {} }").unwrap();
+    fs::write(
+        root.join("Api.cs"),
+        "public class Api { public void Open() {} }",
+    )
+    .unwrap();
     assert!(ok(root, &["find", "Run", "--details"]).contains("App.csproj\tPage.cs"));
     assert!(
         ok(root, &["trace", "Run", "--details"]).contains("[Library.csproj] Api.Open\tconfirmed")

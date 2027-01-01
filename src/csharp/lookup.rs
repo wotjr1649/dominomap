@@ -3,7 +3,8 @@
 //! A looked-up name is written as its full name, so that partial declarations
 //! from files with other `using` directives can be merged afterwards. Several
 //! matches are separated by `|`, a type outside any namespace is written with
-//! `global::`, and a name that a member hides starts with `?`.
+//! `global::`, and a name that a member hides starts with `?`. A generic type
+//! ends with a backtick and its number of type parameters, as in metadata.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,29 @@ fn is_zero(depth: &usize) -> bool {
     *depth == 0
 }
 
-// `A.B<int>.C` names `A.B.C`. Arrays, tuples and expressions name no type here.
+// `A.B<int, T>.C` names `A.B\`2.C`. Arrays, tuples and expressions name no type
+// here.
 pub(crate) fn dotted(written: &str) -> Option<String> {
     let mut name = String::new();
     let mut depth = 0usize;
+    let mut arguments = 0usize;
     for c in written.chars() {
         match c {
-            '<' => depth += 1,
-            '>' if depth > 0 => depth -= 1,
+            '<' => {
+                if depth == 0 {
+                    arguments = 1;
+                }
+                depth += 1;
+            }
+            '>' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    name.push_str(&format!("`{arguments}"));
+                }
+            }
+            ',' if depth == 1 => arguments += 1,
             _ if depth > 0 => {}
-            c if c.is_alphanumeric() || matches!(c, '_' | '.' | ':') => name.push(c),
+            c if c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '`') => name.push(c),
             _ => return None,
         }
     }
@@ -105,30 +119,69 @@ pub(crate) fn candidates(namespace: &str, usings: &[Using], written: &str) -> Ve
 // The types and namespaces that the scanned sources declare, by project.
 #[derive(Default)]
 pub(crate) struct Declarations {
-    types: HashMap<String, BTreeSet<String>>,
+    // A type is public in a project when any part of it there says so.
+    types: HashMap<String, BTreeMap<String, bool>>,
     namespaces: HashMap<String, BTreeSet<String>>,
 }
 
 impl Declarations {
-    pub fn add<'a>(&mut self, project: &str, names: impl IntoIterator<Item = &'a str>) {
-        let add = |map: &mut HashMap<String, BTreeSet<String>>, name: &str| match map.get_mut(name)
-        {
-            Some(projects) if projects.contains(project) => {}
-            Some(projects) => {
-                projects.insert(project.to_owned());
+    pub fn add<'a>(&mut self, project: &str, names: impl IntoIterator<Item = (&'a str, bool)>) {
+        for (name, public) in names {
+            match self.types.get_mut(name) {
+                Some(projects) => match projects.get_mut(project) {
+                    Some(known) => *known |= public,
+                    None => {
+                        projects.insert(project.to_owned(), public);
+                    }
+                },
+                None => {
+                    let projects = BTreeMap::from([(project.to_owned(), public)]);
+                    self.types.insert(name.to_owned(), projects);
+                }
             }
-            None => {
-                map.insert(name.to_owned(), BTreeSet::from([project.to_owned()]));
-            }
-        };
-        for name in names {
-            add(&mut self.types, name);
             let mut namespace = namespace_of(name);
             while !namespace.is_empty() {
-                add(&mut self.namespaces, namespace);
+                match self.namespaces.get_mut(namespace) {
+                    Some(projects) if projects.contains(project) => {}
+                    Some(projects) => {
+                        projects.insert(project.to_owned());
+                    }
+                    None => {
+                        let projects = BTreeSet::from([project.to_owned()]);
+                        self.namespaces.insert(namespace.to_owned(), projects);
+                    }
+                }
                 namespace = namespace_of(namespace);
             }
         }
+    }
+
+    // Whether a type that both declare is public in one and not in the other.
+    // Such an edit changes what other projects' names mean.
+    pub fn access_changed(&self, other: &Self) -> bool {
+        self.types.iter().any(|(name, projects)| {
+            projects.iter().any(|(project, public)| {
+                let now = other.types.get(name).and_then(|p| p.get(project));
+                now.is_some_and(|now| now != public)
+            })
+        })
+    }
+
+    // The namespaces that each of these projects can name.
+    pub fn visible_namespaces<'a>(
+        &'a self,
+        projects: &Projects,
+        viewers: &BTreeSet<String>,
+    ) -> BTreeSet<(String, &'a str)> {
+        let mut found = BTreeSet::new();
+        for (namespace, declaring) in &self.namespaces {
+            for viewer in viewers {
+                if declaring.iter().any(|to| projects.references(viewer, to)) {
+                    found.insert((viewer.clone(), namespace.as_str()));
+                }
+            }
+        }
+        found
     }
 
     // Write each looked-up name of one file's declarations in full.
@@ -192,19 +245,17 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    fn sees(&self, map: &HashMap<String, BTreeSet<String>>, name: &str) -> bool {
-        map.get(name).is_some_and(|to| {
-            to.iter()
-                .any(|to| self.projects.references(self.project, to))
+    fn has_type(&self, name: &str) -> bool {
+        self.declared.types.get(name).is_some_and(|to| {
+            (to.iter()).any(|(to, &public)| self.projects.shows(self.project, to, public))
         })
     }
 
-    fn has_type(&self, name: &str) -> bool {
-        self.sees(&self.declared.types, name)
-    }
-
     fn has_namespace(&self, name: &str) -> bool {
-        self.sees(&self.declared.namespaces, name)
+        self.declared.namespaces.get(name).is_some_and(|to| {
+            to.iter()
+                .any(|to| self.projects.references(self.project, to))
+        })
     }
 
     // `Type.Member` names a member, not a type.
@@ -312,7 +363,7 @@ mod tests {
         ];
         assert_eq!(
             candidates("Shop.Ui", &usings, "Rows<int>"),
-            ["Data.Rows", "Rows", "Shop.Rows", "Shop.Ui.Rows"]
+            ["Data.Rows`1", "Rows`1", "Shop.Rows`1", "Shop.Ui.Rows`1"]
         );
         assert_eq!(
             candidates("Shop.Ui", &usings, "Db"),
@@ -328,7 +379,8 @@ mod tests {
         );
         assert_eq!(candidates("Shop", &usings, "global::Rows"), ["Rows"]);
         assert!(candidates("Shop", &usings, "Rows[]").is_empty());
-        assert_eq!(dotted("A.B<C.D<E>>.F").as_deref(), Some("A.B.F"));
+        assert_eq!(dotted("A.B<C.D<E, F>>.G").as_deref(), Some("A.B`1.G"));
+        assert_eq!(dotted("Map<int, List<int>>").as_deref(), Some("Map`2"));
         assert_eq!(dotted("a.B()"), None);
     }
 }

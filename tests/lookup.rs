@@ -634,3 +634,557 @@ fn typing_a_receiver_does_not_drop_a_reported_call() {
         assert!(out.contains(&format!("{call}()")), "{call}: {out}");
     }
 }
+
+// Folders with a project each, and the folders that each one references.
+fn projects(root: &Path, projects: &[(&str, &[&str])]) {
+    for (name, references) in projects {
+        fs::create_dir_all(root.join(name)).unwrap();
+        let items: String = references
+            .iter()
+            .map(|other| format!(r#"<ProjectReference Include="../{other}/{other}.csproj" />"#))
+            .collect();
+        let text = format!("<Project><ItemGroup>{items}</ItemGroup></Project>");
+        write(root, &format!("{name}/{name}.csproj"), &text);
+    }
+}
+
+// The label of a node that a project declares.
+fn at(project: &str, name: &str) -> String {
+    format!("[{project}/{project}.csproj] {name}")
+}
+
+// Every link of the handler in the Ui project to the node in \`project\`.
+fn ui_links<'a>(out: &'a str, project: &str, name: &str) -> Vec<&'a str> {
+    links(out, &at("Ui", FROM), &at(project, name))
+}
+
+// A form has controls, so a narrowed refresh needs the caller in a plain class.
+#[test]
+fn removing_a_type_of_the_same_name_keeps_the_calls_on_the_nearer_one() {
+    let repo = |namespace: &str| {
+        format!(
+            "namespace {namespace} {{ public class Repo {{
+                public static void Save() {{ }} public void Load() {{ }} }} }}"
+        )
+    };
+    let keep = "namespace Lib { public class Keep { } }";
+    let hub = "using Lib; namespace Acme.Ui { public class Hub {
+        Repo r; public void Step() { Repo.Save(); r.Load(); } } }";
+    let partial = hub.replace("class Hub", "partial class Hub");
+    let form = form("", "Acme.Ui", "Hub hub;", "hub.Step();");
+    let step = "Acme.Ui.Hub.Step";
+    for hub in [hub, &partial] {
+        let dir = sources(&[
+            ("Form.cs", &form),
+            ("Hub.cs", hub),
+            ("LibRepo.cs", &repo("Lib")),
+            ("Keep.cs", keep),
+            ("UiRepo.cs", &repo("Acme.Ui")),
+        ]);
+        let check = || {
+            let out = trace(dir.path());
+            for name in ["Acme.Ui.Repo.Save", "Acme.Ui.Repo.Load"] {
+                assert_eq!(links(&out, step, name), ["confirmed"], "{out}");
+            }
+        };
+        check();
+        fs::remove_file(dir.path().join("LibRepo.cs")).unwrap();
+        check();
+    }
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    projects(root, &[("Core", &[]), ("Ui", &["Core"])]);
+    write(root, "Ui/Form.cs", &form);
+    write(root, "Ui/Hub.cs", hub);
+    write(root, "Core/LibRepo.cs", &repo("Lib"));
+    write(root, "Core/Keep.cs", keep);
+    write(root, "Core/UiRepo.cs", &repo("Acme.Ui"));
+    trace(root);
+    fs::remove_file(root.join("Core/LibRepo.cs")).unwrap();
+    let out = trace(root);
+    for name in ["Acme.Ui.Repo.Save", "Acme.Ui.Repo.Load"] {
+        let found = links(&out, &at("Ui", step), &at("Core", name));
+        assert_eq!(found, ["confirmed"], "{out}");
+    }
+}
+
+#[test]
+fn a_reference_that_shows_a_namespace_reaches_untouched_callers() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let all: [(&str, &[&str]); 3] = [("Core", &[]), ("Other", &[]), ("Ui", &["Core", "Other"])];
+    let less: [(&str, &[&str]); 3] = [("Core", &[]), ("Other", &[]), ("Ui", &["Core"])];
+    projects(root, &all);
+    write(
+        root,
+        "Core/Repo.cs",
+        "namespace Lib { public class Repo { public static void Save() { } } }",
+    );
+    write(
+        root,
+        "Other/X.cs",
+        "namespace Acme.Lib { public class X { } }",
+    );
+    write(
+        root,
+        "Ui/Form.cs",
+        &form("", "Acme.Ui", "", "Lib.Repo.Save();"),
+    );
+    // \`Lib\` means \`Acme.Lib\` while that namespace is visible.
+    let reached = |out: &str| ui_links(out, "Core", "Lib.Repo.Save").len();
+    assert_eq!(reached(&trace(root)), 0);
+    projects(root, &less);
+    assert_eq!(reached(&trace(root)), 1);
+    projects(root, &all);
+    assert_eq!(reached(&trace(root)), 0);
+}
+
+#[test]
+fn a_member_type_is_the_one_that_its_own_project_sees() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let blind: [(&str, &[&str]); 3] = [("Core", &[]), ("Other", &[]), ("Ui", &["Core", "Other"])];
+    let sighted: [(&str, &[&str]); 3] = [
+        ("Core", &["Other"]),
+        ("Other", &[]),
+        ("Ui", &["Core", "Other"]),
+    ];
+    projects(root, &blind);
+    let repo = "namespace Lib { public class Repo { public static Lib.Other Shared; }
+        public class Base { protected Lib.Other held; } }";
+    let other = "namespace Lib { public class Other { public void Save() { } } }";
+    let caller = form("", "Acme.Ui", "", "Lib.Repo.Shared.Save(); held.Save();")
+        .replace("class OrderForm", "class OrderForm : Lib.Base");
+    write(root, "Core/Repo.cs", repo);
+    write(root, "Other/Other.cs", other);
+    write(root, "Ui/Form.cs", &caller);
+    let missing = |out: &str| {
+        out.matches("No matching definition for Lib.Other.Save")
+            .count()
+    };
+    let out = trace(root);
+    assert_eq!(missing(&out), 2, "{out}");
+    // An edit of the declaring file leaves the untouched caller as it was.
+    write(root, "Core/Repo.cs", &format!("using System;\n{repo}"));
+    let out = trace(root);
+    assert_eq!(missing(&out), 2, "{out}");
+    projects(root, &sighted);
+    let out = trace(root);
+    assert_eq!(
+        ui_links(&out, "Other", "Lib.Other.Save"),
+        ["confirmed"; 2],
+        "{out}"
+    );
+    // The caller's own type of that name is not the member's type.
+    write(root, "Ui/Own.cs", other);
+    let out = trace(root);
+    assert_eq!(
+        ui_links(&out, "Other", "Lib.Other.Save"),
+        ["confirmed"; 2],
+        "{out}"
+    );
+    assert!(ui_links(&out, "Ui", "Lib.Other.Save").is_empty(), "{out}");
+    write(root, "Core/Repo.cs", repo);
+    trace(root);
+}
+
+#[test]
+fn a_generic_type_of_the_same_name_keeps_its_own_members() {
+    let calls = "Lib.Repo.Shared.Save();";
+    let generic = "using Repo = Lib.Other;
+        namespace Acme.Lib { public class Repo<T> {
+            public static void Load() { } static Data.Other Shared;
+            internal Repo Prop { get; set; } } }";
+    let plain = "namespace Acme { namespace Lib { public class Repo {
+        public void Load() { } public static global::Lib.Other Shared { get; set; } } } }";
+    let near = "namespace Acme.Ui.Data { public class Repo { public static void Load() { } } }";
+    let other = "namespace Lib { public class Other { public void Save() { } } }";
+    let dir = sources(&[
+        ("Form.cs", &form("", "Acme.Ui", "Data.Repo near;", calls)),
+        ("Generic.cs", generic),
+        ("Plain.cs", plain),
+        ("Near.cs", near),
+        ("Other.cs", other),
+    ]);
+    let out = trace(dir.path());
+    assert_confirmed(&out, "Lib.Other.Save", 1);
+    write(
+        dir.path(),
+        "Near.cs",
+        &near.replace("class Repo", "class Repo<T>"),
+    );
+    let out = trace(dir.path());
+    assert_confirmed(&out, "Lib.Other.Save", 1);
+}
+
+// Two declarations that are not partial are not valid C#. They share one type
+// here, and a private member of one does not hide what the other shows.
+#[test]
+fn a_duplicate_declaration_refreshes_as_a_new_index_reads_it() {
+    let lib = "namespace Lib { public class Repo { public static void Save() { } }
+        public class Other { public void Save() { } } }";
+    let hidden = "namespace Acme.Ui { public class Services { private static int Current; } }";
+    let shown = "namespace Acme.Ui { static class Services { public static Lib.Other Current; } }";
+    let caller = form(
+        "using Lib;",
+        "Acme.Ui",
+        "",
+        "Repo.Save(); Services.Current.Save();",
+    );
+    for (first, second) in [(hidden, shown), (shown, hidden)] {
+        let dir = sources(&[
+            ("Form.cs", &caller),
+            ("Lib.cs", lib),
+            ("S1.cs", first),
+            ("S2.cs", second),
+        ]);
+        let out = trace(dir.path());
+        assert_confirmed(&out, "Lib.Other.Save", 1);
+        write(dir.path(), "Lib.cs", &format!("using System;\n{lib}"));
+        let out = trace(dir.path());
+        assert_confirmed(&out, "Lib.Other.Save", 1);
+    }
+
+    // Nor does an instance member give the type of a static one.
+    let lib = "namespace Data { public class Other { public void Save() { } } }";
+    let instance = "namespace Acme.Ui { public class Services { public Data.Other Current; } }";
+    let shared = "namespace Acme.Ui { static class Services { public static Lib.Other Current; } }";
+    let caller = form("", "Acme.Ui", "", "Services.Current.Save();");
+    for (first, second) in [(instance, shared), (shared, instance)] {
+        let dir = sources(&[
+            ("Form.cs", &caller),
+            ("Lib.cs", lib),
+            ("S1.cs", first),
+            ("S2.cs", second),
+        ]);
+        trace(dir.path());
+        write(dir.path(), "Form.cs", &format!("using System;\n{caller}"));
+        let out = trace(dir.path());
+        assert!(links(&out, FROM, "Data.Other.Save").is_empty(), "{out}");
+    }
+}
+
+#[test]
+fn a_name_keeps_its_number_of_type_parameters() {
+    let plain = "namespace Acme { public class Box {
+        public Box() { this.Use(); } public static void Make() { } public void Use() { } } }";
+    let generic = "namespace Acme.Ui { public partial class Box<T> {
+        public Box() { this.Use(); } public static void Make() { } } }";
+    let part = "namespace Acme.Ui { public partial class Box<T> { public void Use() { } } }";
+    let derived = "namespace Acme.Ui { public class Crate : Box<int> {
+        public void Fill() { this.Use(); } } }";
+    let members = "Box plain; Box<int> typed; Crate crate;";
+    let calls = "Box.Make(); Box<int>.Make(); plain.Use(); typed.Use(); crate.Fill();
+        var a = new Box(); var b = new Acme.Ui.Box<int>();";
+    let dir = sources(&[
+        ("Form.cs", &form("", "Acme.Ui", members, calls)),
+        ("Box.cs", plain),
+        ("Generic.cs", generic),
+        ("Part.cs", part),
+        ("Crate.cs", derived),
+    ]);
+    let check = || {
+        let out = trace(dir.path());
+        for name in [
+            "Acme.Box.Make",
+            "Acme.Box.Use",
+            "Acme.Box.Box",
+            "Acme.Ui.Box<>.Make",
+            "Acme.Ui.Box<>.Use",
+            "Acme.Ui.Box<>.Box",
+        ] {
+            assert_confirmed(&out, name, 1);
+        }
+        let inherited = links(&out, "Acme.Ui.Crate.Fill", "Acme.Ui.Box<>.Use");
+        assert_eq!(inherited, ["confirmed"], "{out}");
+    };
+    check();
+    write(dir.path(), "Part.cs", &format!("using System;\n{part}"));
+    check();
+    write(dir.path(), "Box.cs", &format!("using System;\n{plain}"));
+    check();
+
+    // A generic construction alone has its constructor followed.
+    let dir = sources(&[
+        (
+            "Form.cs",
+            &form("", "Acme.Ui", "", "var b = new Acme.Ui.Box<int>();"),
+        ),
+        ("Generic.cs", generic),
+        ("Part.cs", part),
+    ]);
+    let out = trace(dir.path());
+    let used = links(&out, "Acme.Ui.Box<>.Box", "Acme.Ui.Box<>.Use");
+    assert_eq!(used, ["confirmed"], "{out}");
+
+    // The walk from a namespace passes a type of another arity.
+    let lib = "namespace Lib { public class Box { public static void Make() { } } }";
+    let own = "namespace App { public class Box<TKey, TValue> { public static void Make() { } } }";
+    let dir = sources(&[
+        (
+            "Form.cs",
+            &form(
+                "using Lib;",
+                "App",
+                "",
+                "Box.Make(); Box<int, long>.Make();",
+            ),
+        ),
+        ("Lib.cs", lib),
+        ("Own.cs", own),
+    ]);
+    let out = trace(dir.path());
+    let from = "App.OrderForm.Go_Click";
+    for name in ["Lib.Box.Make", "App.Box<,>.Make"] {
+        assert_eq!(links(&out, from, name), ["confirmed"], "{out}");
+    }
+}
+
+#[test]
+fn a_method_is_reached_only_where_its_access_allows() {
+    let repo = "namespace Acme.Data { public class Repo {
+        public static void Save(object o) { } private static void Save(int id) { }
+        protected static void Guard() { } static void Own() { }
+        void Hidden() { } protected void Kept() { }
+        public void Load() { this.Save(1); Repo.Own(); Hidden(); } } }";
+    let child = "namespace Acme.Data { public class Child : Repo {
+        public void Run() { Repo.Guard(); Kept(); base.Kept(); Repo.Own(); Hidden(); } } }";
+    let calls = "Repo.Save(1); Repo.Guard(); Repo.Own(); r.Hidden(); r.Kept(); r.Load(); c.Run();";
+    let form = form("using Acme.Data;", "Acme.Ui", "Repo r; Child c;", calls);
+    let dir = sources(&[("Form.cs", &form), ("Repo.cs", repo), ("Child.cs", child)]);
+    let check = || {
+        let out = trace(dir.path());
+        assert_confirmed(&out, "Acme.Data.Repo.Save(object)", 1);
+        assert!(
+            links(&out, FROM, "Acme.Data.Repo.Save(int)").is_empty(),
+            "{out}"
+        );
+        for name in ["Guard", "Own", "Hidden", "Kept"] {
+            let to = format!("Acme.Data.Repo.{name}");
+            assert!(links(&out, FROM, &to).is_empty(), "{name}: {out}");
+        }
+        // Every call that no method answers stays reported.
+        for call in ["Repo.Guard()", "Repo.Own()", "r.Hidden()", "r.Kept()"] {
+            assert!(out.contains(call), "{call}: {out}");
+        }
+        // Its own type reaches every method, a derived one the protected ones.
+        let load = "Acme.Data.Repo.Load";
+        for name in ["Save(int)", "Own", "Hidden"] {
+            let to = format!("Acme.Data.Repo.{name}");
+            assert_eq!(links(&out, load, &to), ["confirmed"], "{name}: {out}");
+        }
+        let run = "Acme.Data.Child.Run";
+        assert_eq!(
+            links(&out, run, "Acme.Data.Repo.Guard"),
+            ["confirmed"],
+            "{out}"
+        );
+        assert_eq!(
+            links(&out, run, "Acme.Data.Repo.Kept"),
+            ["confirmed"; 2],
+            "{out}"
+        );
+        for name in ["Own", "Hidden"] {
+            let to = format!("Acme.Data.Repo.{name}");
+            assert!(links(&out, run, &to).is_empty(), "{name}: {out}");
+        }
+    };
+    check();
+    write(dir.path(), "Form.cs", &format!("{form}// edited\n"));
+    check();
+    // A change of access alone reaches the callers.
+    write(
+        dir.path(),
+        "Repo.cs",
+        &repo.replace("static void Own", "public static void Own"),
+    );
+    let out = trace(dir.path());
+    assert_confirmed(&out, "Acme.Data.Repo.Own", 1);
+    write(dir.path(), "Repo.cs", repo);
+    check();
+
+    // A construction that access keeps away stays reported.
+    let shut = "namespace Acme.Data { public class Shut {
+        static Shut() { Repo.Save(null); } Shut() { Repo.Save(null); } } }";
+    let calls = "new Shut();";
+    let caller = format!(
+        "using Acme.Data;\nusing System;\n{}",
+        self::form("", "Acme.Ui", "", calls)
+    );
+    write(dir.path(), "Shut.cs", shut);
+    write(dir.path(), "Form.cs", &caller);
+    let out = trace(dir.path());
+    assert!(
+        links(&out, FROM, "Acme.Data.Shut.Shut()").is_empty(),
+        "{out}"
+    );
+    assert!(
+        out.contains("No matching definition for Shut.Shut"),
+        "{out}"
+    );
+    let run = links(&out, FROM, "Acme.Data.Shut.Shut() static");
+    assert_eq!(run, ["inferred"], "{out}");
+}
+
+#[test]
+fn a_primary_constructor_parameter_hides_a_type() {
+    let lib = "namespace Acme.Data {
+        public class Repo { public static void Save() { } }
+        public class Other { public void Save() { } }
+        public class FormBase { protected Other held; public FormBase(Other o) { } } }";
+    let calls = "Repo.Save(); Again(); held.Save();";
+    let form = form("using Acme.Data;", "Acme.Ui", "", calls).replace(
+        "class OrderForm",
+        "partial class OrderForm(Other Repo) : FormBase(Repo)",
+    );
+    let part = "namespace Acme.Ui { partial class OrderForm { void Again() { Repo.Save(); } } }";
+    let dir = sources(&[("Form.cs", &form), ("Lib.cs", lib), ("Part.cs", part)]);
+    let check = || {
+        let out = trace(dir.path());
+        assert!(!out.contains("Acme.Data.Repo.Save"), "{out}");
+        assert_confirmed(&out, "Acme.Data.Other.Save", 2);
+        let again = links(&out, "Acme.Ui.OrderForm.Again", "Acme.Data.Other.Save");
+        assert_eq!(again, ["confirmed"], "{out}");
+    };
+    check();
+    write(dir.path(), "Part.cs", &format!("using System;\n{part}"));
+    check();
+}
+
+#[test]
+fn an_internal_type_of_another_project_is_not_visible() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    projects(root, &[("Data", &[]), ("Ui", &["Data"])]);
+    let hidden = "namespace Acme.Ui { class Repo {
+        public static void Save() { } public void Load() { } } }";
+    let outer = "namespace Acme { public class Repo {
+        public static void Save() { } public void Load() { } } }";
+    write(root, "Data/Repo.cs", hidden);
+    write(root, "Ui/Repo.cs", outer);
+    let kit =
+        "namespace Acme.Ui { class Kit { public Kit() { Kit.Warm(); } static void Warm() { } }
+        class Lamp { static Lamp() { Warm(); } static void Warm() { } } }";
+    write(root, "Data/Kit.cs", kit);
+    write(
+        root,
+        "Ui/Form.cs",
+        &form(
+            "",
+            "Acme.Ui",
+            "Repo r;",
+            "Repo.Save(); r.Load(); new Kit(); new Lamp();",
+        ),
+    );
+    let check = |near: &[&str], far: &[&str]| {
+        let out = trace(root);
+        for name in ["Save", "Load"] {
+            let found = ui_links(&out, "Data", &format!("Acme.Ui.Repo.{name}"));
+            assert_eq!(found, near, "{name}: {out}");
+            let found = ui_links(&out, "Ui", &format!("Acme.Repo.{name}"));
+            assert_eq!(found, far, "{name}: {out}");
+        }
+    };
+    check(&[], &["confirmed"]);
+    // Nothing else answers this construction, so it stays reported.
+    let out = trace(root);
+    assert!(
+        ui_links(&out, "Data", "Acme.Ui.Kit.Kit").is_empty(),
+        "{out}"
+    );
+    assert!(out.contains("No matching definition for Kit.Kit"), "{out}");
+    assert!(
+        out.contains("No matching definition for Lamp.Lamp"),
+        "{out}"
+    );
+    // A friend declaration makes the choice uncertain.
+    let friend = "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"Ui\")]\n";
+    write(root, "Data/Friends.cs", friend);
+    check(&["inferred"], &[]);
+    fs::remove_file(root.join("Data/Friends.cs")).unwrap();
+    check(&[], &["confirmed"]);
+    write(
+        root,
+        "Data/Friends.cs",
+        &format!("#if DEBUG\n{friend}#endif\n"),
+    );
+    check(&["inferred"], &[]);
+    fs::remove_file(root.join("Data/Friends.cs")).unwrap();
+    let project =
+        r#"<Project><ItemGroup><InternalsVisibleTo Include="Ui" /></ItemGroup></Project>"#;
+    write(root, "Data/Data.csproj", project);
+    check(&["inferred"], &[]);
+    write(root, "Data/Data.csproj", "<Project/>");
+    check(&[], &["confirmed"]);
+    write(
+        root,
+        "Data/Repo.cs",
+        &hidden.replace("class Repo", "public class Repo"),
+    );
+    check(&["confirmed"], &[]);
+    write(root, "Data/Repo.cs", hidden);
+    check(&[], &["confirmed"]);
+}
+
+// A base that is not scanned may declare a member that wins over a type name.
+// An interface cannot, and a namespace is not taken for a member.
+#[test]
+fn a_static_call_stays_confirmed_unless_an_unscanned_base_class_could_win() {
+    let lib = "namespace Acme.Data {
+        public class Repo { public static void Save() { } }
+        public class Services { public static Repo Current; public void Use() { } }
+        public class Plain { } public class Screen : Form { } public interface INear { } }";
+    let to = "Acme.Data.Repo.Save";
+    let cases = [
+        ("", "inferred", "Form"),
+        ("", "inferred", "System.Windows.Forms.UserControl"),
+        ("", "inferred", "XtraForm, IDisposable"),
+        ("", "confirmed", "IDisposable"),
+        (
+            "",
+            "confirmed",
+            "System.ComponentModel.INotifyPropertyChanged, IDisposable",
+        ),
+        ("", "confirmed", "Plain, IDisposable"),
+        ("", "confirmed", "INear"),
+        ("", "inferred", "Screen"),
+        // The first letters alone do not make an interface.
+        ("", "inferred", "Inventory"),
+    ];
+    for (usings, confidence, bases) in cases {
+        let form = form(
+            &format!("using Acme.Data; {usings}"),
+            "Acme.Ui",
+            "",
+            "Repo.Save(); Services.Current.ToString();",
+        )
+        .replace("class OrderForm", &format!("class OrderForm : {bases}"));
+        let dir = sources(&[("Form.cs", &form), ("Lib.cs", lib)]);
+        let out = trace(dir.path());
+        assert_eq!(links(&out, FROM, to), [confidence], "{bases}: {out}");
+    }
+    let calls = "Acme.Data.Repo.Save(); D.Repo.Save(); D::Repo.Save();
+        Acme.Data.Services.Current.Use(); R.Save(); Services.Current.Use();";
+    let form = form(
+        "using Acme.Data; using D = Acme.Data; using R = Acme.Data.Repo;",
+        "Acme.Ui",
+        "",
+        calls,
+    )
+    .replace("class OrderForm", "partial class OrderForm : IDisposable");
+    let part = "namespace Acme.Ui { partial class OrderForm : Form { } }";
+    let repo = "Acme.Data.Repo.Save";
+    let lib = lib.replace(
+        "public static Repo Current;",
+        "public static Services Current;",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Lib.cs", &lib), ("Part.cs", part)]);
+    let out = trace(dir.path());
+    let found = links(&out, FROM, repo);
+    let count = |confidence| found.iter().filter(|c| **c == confidence).count();
+    assert_eq!((count("confirmed"), count("inferred")), (3, 1), "{out}");
+    let mut used = links(&out, FROM, "Acme.Data.Services.Use");
+    used.sort_unstable();
+    assert_eq!(used, ["confirmed", "inferred"], "{out}");
+}

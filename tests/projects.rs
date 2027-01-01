@@ -33,7 +33,7 @@ fn trace_with_rebuild(root: &Path, label: &str) -> String {
 }
 
 const ACTIONS: &str = r#"namespace Demo {
-    class Actions {
+    public class Actions {
         public void Show(int id) {}
         public void Show(string title) {}
         public void Pick(int id, string name, int count) {}
