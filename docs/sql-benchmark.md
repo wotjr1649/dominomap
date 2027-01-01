@@ -28,11 +28,11 @@ Every legacy mismatch is listed below. The only Tree-sitter exact mismatch is or
 | --- | --- | --- | --- |
 | TOP on direct DML | 11, 12, 13 | c03, c04, c05 | The write target is missing. INSERT can retain the source read. |
 | Write through a CTE | 15 | c08 | The write target is unresolved. |
-| MERGE actions | 16 | c06, c10 | `UPDATE` is reported as an unresolved write. The other actions, the target and the USING source are missed. |
+| MERGE actions | 16 | c06, c10 | Each action is reported as an unresolved write. The target and the USING source are missed. |
 | OUTPUT INTO | 17 | c07, x02, x03 | The additional destination insert is absent. |
 | Quoted dot in a name | 20 | b08 | No table reference is returned. |
 | Reconstructed TOP | 25, 43, 44 | s04 | Only an unresolved reference remains. |
-| Reconstructed MERGE | 46 | s05 | The read and write inside the batch are lost. |
+| Reconstructed MERGE | 46 | s05 | The action is an unresolved write. Its target and the read are lost. |
 | Nested execution | 47 | s03 | The inner delete is unresolved. |
 
 The regenerated batch tests retain inferred confidence for names recovered from literals or variable assignments. Original 29, 30, 32 and 45 distinguish fixed and input-dependent targets. Original 34 checks that an output parameter can invalidate an earlier value. The [additional regression tests](../src/sql/evaluation.rs) also isolate errors in neighboring statements and evaluate an ambiguous CTE write.

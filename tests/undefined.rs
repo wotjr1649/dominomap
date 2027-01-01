@@ -378,6 +378,13 @@ fn a_merge_update_the_legacy_reader_cannot_follow_stays_unresolved() {
         let trace = ok(dir.path(), "legacy", &["trace", BUTTON]);
         assert_eq!(trace.contains(reason), unread, "{trace}");
     }
+    // Several actions on one line are one unresolved step.
+    let sql = "CREATE PROC dbo.LookupStock AS
+MERGE dbo.Items AS t USING dbo.Feed AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE THEN DELETE;
+";
+    let dir = project(&[("StockLookup.cs", LOOKUP), ("Procs.sql", sql)]);
+    let trace = ok(dir.path(), "legacy", &["trace", BUTTON]);
+    assert_eq!(trace.matches(reason).count(), 1, "{trace}");
 }
 
 type State = (Vec<String>, BTreeMap<String, usize>);
@@ -489,5 +496,227 @@ fn refreshed_tables_match_a_new_database_after_every_kind_of_edit() {
                 "{reader} step {step} {file} {body:?}"
             );
         }
+    }
+}
+
+fn undefined_tables(db: &Path) -> Vec<String> {
+    let connection = Connection::open(db).unwrap();
+    let mut statement = connection
+        .prepare("SELECT name FROM nodes WHERE kind='undefined' ORDER BY name")
+        .unwrap();
+    let names = statement.query_map([], |row| row.get(0)).unwrap();
+    names.map(Result::unwrap).collect()
+}
+
+// A word after FROM or a write verb is not always a table. Each case names the
+// tables a procedure body really uses and whether it writes something the
+// legacy reader cannot follow.
+#[test]
+fn the_legacy_reader_makes_no_table_from_a_keyword() {
+    let unread = "Cannot resolve the write target to a single table";
+    let cases: &[(&str, &[&str], bool)] = &[
+        // Foreign key actions write nothing.
+        (
+            "ALTER TABLE dbo.Lines ADD FOREIGN KEY (id) REFERENCES dbo.Parts (id)\n    ON DELETE NO ACTION ON UPDATE NO ACTION;",
+            &[],
+            false,
+        ),
+        // MERGE actions name no target of their own.
+        (
+            "MERGE dbo.Items AS t USING dbo.Feed AS s ON t.id = s.id\nWHEN MATCHED THEN DELETE\nWHEN NOT MATCHED THEN INSERT (id) VALUES (s.id);",
+            &[],
+            true,
+        ),
+        (
+            "MERGE dbo.Items AS t USING dbo.Feed AS s ON t.id = s.id\nWHEN MATCHED THEN DELETE OUTPUT $action INTO @log;",
+            &[],
+            true,
+        ),
+        (
+            "MERGE dbo.Items AS t USING dbo.Feed AS s ON t.id = s.id\nWHEN NOT MATCHED THEN INSERT (id) VALUES (s.id);",
+            &[],
+            true,
+        ),
+        // A rowset function is not a table.
+        (
+            "INSERT INTO OPENROWSET('SQLNCLI', 'x', 'q') SELECT 1;",
+            &[],
+            true,
+        ),
+        ("INSERT OPENQUERY(Srv, 'q') VALUES (1);", &[], true),
+        ("UPDATE OPENQUERY(Srv, 'q') SET a = 1;", &[], true),
+        ("DELETE OPENQUERY(Srv, 'q');", &[], true),
+        (
+            "DELETE FROM OPENDATASOURCE('p', 's').db.dbo.Far;",
+            &[],
+            true,
+        ),
+        // IS DISTINCT FROM compares values.
+        (
+            "SELECT id FROM dbo.Kept\nWHERE a IS DISTINCT FROM b AND c IS NOT DISTINCT FROM d;",
+            &["dbo.Kept"],
+            false,
+        ),
+        // A permission list names no statement.
+        ("REVOKE SELECT ON dbo.Items FROM auditor;", &[], false),
+        ("REVOKE DELETE FROM auditor;", &[], false),
+        (
+            "SELECT 1\nREVOKE CONTROL ON dbo.Items FROM auditor",
+            &[],
+            false,
+        ),
+        (
+            "REVOKE GRANT OPTION FOR SELECT ON dbo.Items FROM auditor CASCADE;",
+            &[],
+            false,
+        ),
+        (
+            "GRANT SELECT ON dbo.Items TO writer WITH GRANT OPTION\nDELETE FROM dbo.Kept",
+            &["dbo.Kept"],
+            false,
+        ),
+        // FOR UPDATE is a clause of a cursor, not a statement.
+        (
+            "DECLARE c CURSOR FOR SELECT id FROM dbo.Kept FOR UPDATE\nTHROW 50000, 'm', 1",
+            &["dbo.Kept"],
+            false,
+        ),
+        // These statements have a FROM of their own.
+        ("SELECT 1\nRESTORE FILELISTONLY FROM URL = 'x'", &[], false),
+        (
+            "SELECT 1\nDROP SIGNATURE FROM dbo.Sign BY CERTIFICATE c",
+            &[],
+            false,
+        ),
+        // A queue is not a table.
+        (
+            "SELECT @n = 1\nRECEIVE TOP (1) @h = conversation_handle FROM dbo.Mail",
+            &[],
+            false,
+        ),
+        // ON also ends a SET option, so these statements still write.
+        (
+            "SET NOCOUNT ON\nUPDATE dbo.Kept SET a = 1\nSET XACT_ABORT ON\nDELETE FROM dbo.Gone",
+            &["dbo.Gone", "dbo.Kept"],
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (body, tables, writes_unread) in cases {
+        let quoted = body.replace('\'', "''");
+        for (form, text) in [
+            ("static", (*body).to_owned()),
+            ("dynamic", format!("EXEC(N'{quoted}');")),
+        ] {
+            let sql = format!("CREATE PROC dbo.LookupStock AS\n{text}\n");
+            let dir = project(&[("StockLookup.cs", LOOKUP), ("Procs.sql", &sql)]);
+            let trace = ok(dir.path(), "legacy", &["trace", BUTTON]);
+            let found = undefined_tables(&dir.path().join("legacy.sqlite3"));
+            if found != *tables {
+                wrong.push(format!("{form} {body:?}: tables {found:?}"));
+            }
+            // Dynamic text reports an unread target in its own words.
+            let shown = if form == "static" {
+                trace.contains(unread)
+            } else {
+                trace.contains("target not resolved from fixed text")
+            };
+            if *writes_unread && !shown || form == "static" && !*writes_unread && shown {
+                wrong.push(format!("{form} {body:?}: unread write shown: {shown}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_dbo_link_says_why_it_is_inferred_and_impact_follows_the_same_rule() {
+    for reader in READERS {
+        let dir = project(&[
+            ("StockLookup.cs", LOOKUP),
+            (
+                "Tables.sql",
+                "CREATE TABLE Orders(id int);\nGO\nCREATE VIEW Open_orders AS SELECT 1 AS id;\n",
+            ),
+            (
+                "Procs.sql",
+                "CREATE PROC dbo.LookupStock AS\nUPDATE dbo.Orders SET a = 1;\nSELECT id FROM dbo.Open_orders;\n",
+            ),
+        ]);
+        let root = dir.path();
+        let trace = ok(root, reader, &["trace", BUTTON]);
+        let why = "definition names no schema, dbo assumed";
+        link(&trace, "dbo.LookupStock", "Orders", "inferred", why);
+        link(&trace, "dbo.LookupStock", "Open_orders", "inferred", why);
+        for name in ["dbo.Orders", "DBO.open_orders"] {
+            let impact = ok(root, reader, &["impact", name]);
+            assert!(impact.contains(BUTTON), "{reader} {name}: {impact}");
+        }
+        let at = ok(
+            root,
+            reader,
+            &["impact", "dbo.Orders", "--at", "Tables.sql:1"],
+        );
+        assert!(at.contains(BUTTON), "{reader}: {at}");
+        absent(root, reader, "sales.Orders");
+    }
+}
+
+#[test]
+fn an_ambiguous_table_lists_a_way_to_reach_each_candidate() {
+    for reader in READERS {
+        let dir = project(&[
+            ("StockLookup.cs", LOOKUP),
+            ("Tables.sql", "CREATE TABLE Orders(id int);\n"),
+            (
+                "Again.sql",
+                "CREATE TABLE audit.Orders(id int);\nGO\nCREATE VIEW history.Orders AS SELECT 1 AS id;\n",
+            ),
+            (
+                "Procs.sql",
+                "CREATE PROC dbo.LookupStock AS\nSELECT id FROM sales.Orders;\nSELECT id FROM Orders;\n",
+            ),
+        ]);
+        let root = dir.path();
+        let (success, text) = cli(
+            root,
+            &format!("{reader}.sqlite3"),
+            reader,
+            &["impact", "Anchor"],
+        );
+        assert!(!success && text.contains("table not found"), "{text}");
+        ok(root, reader, &["trace", BUTTON]);
+        let (success, text) = cli(
+            root,
+            &format!("{reader}.sqlite3"),
+            reader,
+            &["impact", "Orders"],
+        );
+        assert!(!success, "{text}");
+        let listed = text
+            .trim()
+            .split_once("Choose one of: ")
+            .unwrap_or_else(|| panic!("{reader}: {text}"))
+            .1
+            .split(" | excluded")
+            .next()
+            .unwrap();
+        let mut names = Vec::new();
+        for candidate in listed.split("; ") {
+            let candidate = candidate.trim_end_matches(" (table without definition)");
+            let mut args = vec!["impact"];
+            match candidate.split_once(" --at ") {
+                Some((name, site)) => args.extend([name, "--at", site]),
+                None => args.push(candidate),
+            }
+            names.push(args[1].to_owned());
+            ok(root, reader, &args);
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            ["Orders", "audit.Orders", "history.Orders", "sales.Orders"],
+            "{reader}: {text}"
+        );
     }
 }

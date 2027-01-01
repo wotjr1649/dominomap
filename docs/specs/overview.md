@@ -53,7 +53,7 @@ For an unchanged ordinary caller, [rebind only calls to affected declarations](.
 
 All three commands share one local index. Ignore whitespace and ASCII letter case for matching. `find` accepts substrings and ranks exact names and labels before partial matches and documentation. For comments and procedure headers, cache ranges in the source and display only the matched words with their original spacing. Search hits establish locations only.
 
-`trace` requires a complete button label. `impact` accepts a complete table name with or without its schema. An ambiguous start requires a more specific name or `--at FILE:LINE` using the source-relative path and one-based line. A shared button can also be addressed as `"[App.csproj] Save"`.
+`trace` requires a complete button label. `impact` accepts a complete table name with or without its schema. An ambiguous start requires a more specific name or `--at FILE:LINE` using the source-relative path and one-based line. When several tables answer to a name, `impact` lists the arguments that reach each of them, including a table without a definition. A shared button can also be addressed as `"[App.csproj] Save"`.
 
 Each command prints a summary. For `trace` and `impact` it counts the tables on the reported paths that no file defines as `tables without definition N`. With `--details`, one tab-separated table follows. Search rows show the match, kind, basis, project, file and line. Path rows show the endpoints, confidence, reason, file and line. Exclusion details go to standard error. A file that cannot be read or decoded, or a C# or project file that cannot be parsed, aborts the refresh and preserves the last successful index. Missing definitions appear as unresolved steps on the affected paths.
 
@@ -82,10 +82,12 @@ Definitions are the `CREATE TABLE`, `CREATE VIEW` and `ALTER VIEW` statements of
 
 - Each schema-qualified name is one table, compared without case. It is shown with the spelling that sorts first among all references, and `find` locates it at the first reference by file and line.
 - A name without a schema refers to every table that shares its last part, defined or not, and several give inferred candidates. It stands alone only when no such table has a schema.
-- A `dbo` name can mean a definition written without a schema. That link is inferred.
+- A `dbo` name can mean a definition written without a schema. That link is inferred and says `definition names no schema, dbo assumed`. `impact` finds such a definition by the `dbo` name too.
 - A name recovered from dynamic SQL follows the same rules, and only when the whole name is fixed text.
 
 A view is listed by name and its links say `view content not analyzed`. The tables it reads are not linked through it. Several statements of one view name, such as `CREATE VIEW` and a later `ALTER VIEW`, are one view located at the first of them by file and line.
+
+The legacy reader takes a reserved word as a table name only when it is bracketed or quoted. It reports a `MERGE` action and a write through a rowset function as unresolved writes, and reads no table from a foreign key action or a permission list.
 
 Temporary tables, table variables and common table expressions are left out. A write through a common table expression that the reader cannot follow is an unresolved step. Without a definition of that name, a system catalog object and a name in another database or server are unresolved steps that say which they are.
 

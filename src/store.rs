@@ -10,9 +10,9 @@ use crate::{
     index::{self, Scan, Update},
     scope::Scope,
     search::{Hit, Search, compact},
-    sql::{Gap, Reader},
+    sql::{Gap, Reader, tables},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 const APPLICATION_ID: i32 = 0x444D4150; // DMAP
@@ -285,11 +285,17 @@ fn lookup(
     } else {
         "'button'"
     };
+    // As for links, dbo.X can mean a definition written without a schema.
+    let dbo = (direction == Direction::Impact)
+        .then(|| tables::without_dbo(term))
+        .flatten()
+        .map(compact);
     let mut stmt = db.prepare(&format!(
-        "SELECT id,name,file,line FROM nodes WHERE kind IN ({kinds})"
+        "SELECT id,name,file,line,kind FROM nodes WHERE kind IN ({kinds})"
     ))?;
     let mut nodes = stmt.query([])?;
-    let mut found = None;
+    let mut named = Vec::new();
+    let mut assumed = Vec::new();
     while let Some(row) = nodes.next()? {
         let name: String = row.get(1)?;
         let matches = if direction == Direction::Trace {
@@ -301,23 +307,58 @@ fn lookup(
         } else {
             compact(&name) == key || compact(crate::sql::short_name(&name)) == key
         };
-        if matches {
-            if let Some(site) = at {
-                let file: String = row.get(2)?;
-                if site.line != row.get::<_, usize>(3)?
-                    || crate::scope::relative_key(&file).as_ref() != Some(&site.file)
-                {
-                    continue;
-                }
-            }
-            ensure!(
-                found.is_none(),
-                "ambiguous {kind}: {term}. Use find --details and select a location with --at FILE:LINE, or give a table with its schema."
-            );
-            found = Some(row.get(0)?);
-        }
+        let list = if matches {
+            &mut named
+        } else if dbo.as_ref() == Some(&compact(&name)) && row.get_ref(4)?.as_str()? != "undefined"
+        {
+            &mut assumed
+        } else {
+            continue;
+        };
+        let file: String = row.get(2)?;
+        let line: usize = row.get(3)?;
+        list.push((name, file, line, row.get::<_, usize>(0)?));
     }
-    Ok(found)
+    let mut found = if named.is_empty() { assumed } else { named };
+    if let Some(site) = at {
+        found.retain(|(_, file, line, _)| {
+            site.line == *line && crate::scope::relative_key(file).as_ref() == Some(&site.file)
+        });
+    }
+    if found.len() > 1 {
+        ensure!(
+            direction == Direction::Impact,
+            "ambiguous {kind}: {term}. Use find --details and select a location with --at FILE:LINE."
+        );
+        bail!(
+            "ambiguous {kind}: {term}. Choose one of: {}",
+            choices(found)
+        );
+    }
+    Ok(found.first().map(|(.., id)| *id))
+}
+
+// Arguments that reach each candidate. A table without a definition has no
+// location, and its name is its own.
+fn choices(mut found: Vec<(String, String, usize, usize)>) -> String {
+    let quoted = |text: String| {
+        if text.contains(char::is_whitespace) {
+            format!("\"{text}\"")
+        } else {
+            text
+        }
+    };
+    found.sort_by_cached_key(|(name, file, line, _)| {
+        (name.to_ascii_lowercase(), file.clone(), *line)
+    });
+    let choices = found.into_iter().map(|(name, file, line, _)| {
+        if file.is_empty() {
+            format!("{} (table without definition)", quoted(name))
+        } else {
+            format!("{} --at {}", quoted(name), quoted(format!("{file}:{line}")))
+        }
+    });
+    choices.collect::<Vec<_>>().join("; ")
 }
 
 // Match by source identity rather than vector position: inserting a file early

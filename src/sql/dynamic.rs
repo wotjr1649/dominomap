@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Execution, Kind, Token, common_tables, object_name, physical_accesses, punctuation, tokens,
-    word,
+    Execution, Kind, Token, after_permissions, common_tables, object_name, physical_accesses,
+    punctuation, tokens, word,
 };
 
 // A placeholder is part of its enclosing identifier. In particular a suffix
@@ -380,7 +380,15 @@ fn legacy_batch(_: usize, text: &Text, site: Execution, out: &mut Vec<Execution>
     let common = common_tables(&sql);
     let mut accesses = Vec::new();
     let before = out.len();
+    let mut statements = 0;
     for k in 0..sql.len() {
+        if k < statements {
+            continue;
+        }
+        if let Some(end) = after_permissions(&sql, k) {
+            statements = end;
+            continue;
+        }
         if let Some(write) = physical_accesses(&sql, k, &common, &mut accesses) {
             out.push(Execution {
                 operation: Some(write.operation),

@@ -1104,6 +1104,9 @@ impl Graph {
                 "view" => detail.push_str(" | view content not analyzed"),
                 _ => {}
             }
+            if schema_assumed {
+                detail.push_str(" | definition names no schema, dbo assumed");
+            }
             let guessed = several || schema_assumed || self.nodes[to].kind == "undefined";
             self.link(from, to, site, &detail, Flow::Reset, inferred || guessed);
         }
