@@ -327,6 +327,8 @@ struct Lookup<'a> {
 
 struct Selection<'a> {
     targets: Vec<&'a Definition<'a>>,
+    // Static constructors beside the instance constructor that is called.
+    statics: Vec<&'a Definition<'a>>,
     incompatible: bool,
 }
 
@@ -348,9 +350,17 @@ impl<'a> Selection<'a> {
         if let Some(best) = options.iter().map(score).max() {
             options.retain(|other| score(other) == best);
         }
+        // A construction calls an instance constructor where one matches.
+        let mut statics = Vec::new();
+        if call.construction && options.iter().any(|t| !t.method.static_constructor) {
+            (statics, options) = options
+                .into_iter()
+                .partition(|t| t.method.static_constructor);
+        }
         Self {
             incompatible: had_candidates && options.is_empty(),
             targets: options,
+            statics,
         }
     }
 }
@@ -480,6 +490,9 @@ impl Graph {
                 let mut label = format!("{owner}.{}", method.name);
                 if counts[&method.name] > 1 {
                     label += &format!("({})", method.params.join(","));
+                    if method.static_constructor {
+                        label += " static";
+                    }
                 }
                 let id = graph.node(
                     kind,
@@ -944,6 +957,17 @@ impl Graph {
                 &detail,
                 flow,
                 options.len() > 1,
+            );
+        }
+        // Its body still runs, but only before the first use of the class.
+        for target in selection.statics.iter().filter(|t| t.id != d.id) {
+            self.link(
+                d.id,
+                target.id,
+                &call.site,
+                "Static constructor, which runs at most once",
+                Flow::Reset,
+                true,
             );
         }
     }

@@ -857,3 +857,150 @@ fn damaged_literal_sql_counts_once_for_each_damaged_line() {
     let (out, _) = refreshed(root, &["impact", "dbo.Shelf"]);
     assert!(!out.contains("unread"), "{out}");
 }
+
+// Each class is in its own file, so that an edit elsewhere leaves the
+// constructors to be read as declarations.
+const OPENER: &str = r#"namespace Demo {
+    class Panel {
+        void Init() { this.btn.Text = "Open"; this.btn.Click += OnOpen; }
+        void OnOpen(object sender, EventArgs e) { var child = new Child(); }
+    }
+}"#;
+
+const LOADER: &str =
+    "namespace Demo { class Loader { public void Load() {} public void Warm() {} } }";
+
+const SHARED_BASE: &str = r#"namespace Demo {
+    class BaseForm : Form {
+        static Loader shared; Loader loader;
+        static BaseForm() { shared.Warm(); }
+        public BaseForm() { loader.Load(); }
+    }
+}"#;
+
+// One confirmed link to the instance constructor, and the static one kept as inferred.
+fn assert_instance_and_static(out: &str, from: &str, to: &str) {
+    let found: Vec<_> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{from}\t{to}()")))
+        .collect();
+    assert_eq!(found.len(), 2, "{out}");
+    assert!(
+        found.iter().any(|l| l.starts_with("\tconfirmed\t")),
+        "{out}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|l| l.starts_with(" static\tinferred\t") && l.contains("Static constructor")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{to}() static\tDemo.Loader.Warm\t")),
+        "{out}"
+    );
+}
+
+// The derived constructor is judged again while its base is only declarations.
+fn check_base_links(derived: &str) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(root, "Base.cs", SHARED_BASE);
+    write(root, "Helper.cs", "namespace Demo { class Helper { } }");
+    write(
+        root,
+        "Child.cs",
+        &format!("namespace Demo {{ class Child : BaseForm {{ Helper helper; {derived} }} }}"),
+    );
+    let check = |out: &str| {
+        assert_instance_and_static(out, "Demo.Child.Child", "Demo.BaseForm.BaseForm");
+        assert!(
+            out.contains("Demo.BaseForm.BaseForm()\tDemo.Loader.Load\t"),
+            "{out}"
+        );
+    };
+    check(&ok(root, &["trace", "Open"]).0);
+    write(
+        root,
+        "Helper.cs",
+        "namespace Demo { class Helper { int edited; } }",
+    );
+    check(&refreshed(root, &["trace", "Open"]).0);
+}
+
+#[test]
+fn an_unwritten_base_call_goes_to_the_instance_constructor() {
+    check_base_links("public Child() { }");
+}
+
+#[test]
+fn a_written_base_call_goes_to_the_instance_constructor() {
+    check_base_links("public Child() : base() { }");
+}
+
+#[test]
+fn creating_an_object_goes_to_the_instance_constructor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(
+        root,
+        "Child.cs",
+        r#"namespace Demo {
+    class Child : Form {
+        static Loader shared;
+        static Child() { shared.Warm(); }
+        public Child() { }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open"]);
+    assert_instance_and_static(&out, "Demo.Panel.OnOpen", "Demo.Child.Child");
+    // Only the caller changes, so the constructors are read as declarations.
+    write(root, "Panel.cs", &format!("{OPENER}\n// edited\n"));
+    let (out, _) = refreshed(root, &["trace", "Open"]);
+    assert_instance_and_static(&out, "Demo.Panel.OnOpen", "Demo.Child.Child");
+    // Without an instance constructor, the static one is still followed as before.
+    write(
+        root,
+        "Child.cs",
+        "namespace Demo { class Child { static Loader shared; static Child() { shared.Warm(); } } }",
+    );
+    let (out, _) = refreshed(root, &["trace", "Open"]);
+    assert!(
+        out.contains("Demo.Panel.OnOpen\tDemo.Child.Child\tconfirmed"),
+        "{out}"
+    );
+    assert!(out.contains("Demo.Child.Child\tDemo.Loader.Warm"), "{out}");
+}
+
+#[test]
+fn a_static_constructor_does_not_link_to_itself() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Panel.cs", OPENER);
+    write(root, "Loader.cs", LOADER);
+    write(
+        root,
+        "Child.cs",
+        r#"namespace Demo {
+    class Child {
+        static Child shared; Loader loader;
+        static Child() { shared = new Child(); }
+        private Child() { loader.Load(); }
+    }
+}"#,
+    );
+    let (out, _) = ok(root, &["trace", "Open"]);
+    assert!(
+        out.contains("Demo.Child.Child() static\tDemo.Child.Child()\tconfirmed"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Demo.Child.Child() static\tDemo.Child.Child() static"),
+        "{out}"
+    );
+}

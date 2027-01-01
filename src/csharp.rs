@@ -219,6 +219,9 @@ pub(crate) struct Method {
     // A constructor that takes nothing, writes nothing and only constructs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup: bool,
+    // Runs once before the class is first used. A construction does not call it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_constructor: bool,
     #[serde(default)]
     pub effects: Vec<Effect>,
     pub operation: bool,
@@ -700,6 +703,7 @@ impl Body<'_, '_> {
             inheritable: false,
             constructor: false,
             setup: false,
+            static_constructor: false,
             effects: walk.effects,
             operation: false,
             calls: walk.calls,
@@ -1207,29 +1211,31 @@ fn read_class(
             nested: false,
             deferred: false,
         };
+        let method = member.kind() == "method_declaration";
+        let modifiers: Vec<_> = children(member)
+            .filter(|n| n.kind() == "modifier")
+            .map(|n| text(n, source))
+            .collect();
+        let static_constructor = !method && modifiers.contains(&"static");
         if let Some(initializer) = child(member, "constructor_initializer") {
             walk.initializer(initializer, field(member, "name", source));
-        } else if member.kind() == "constructor_declaration"
+        } else if !method
+            && !static_constructor
             && (walk.class.partial || !walk.class.bases.is_empty())
-            && !children(member).any(|n| n.kind() == "modifier" && text(n, source) == "static")
         {
             walk.implicit_base(member);
         }
         if let Some(body) = member.child_by_field_name("body") {
             walk.visit(body);
         }
-        let method = member.kind() == "method_declaration";
         if method || !params.is_empty() || !walk.effects.is_empty() || !walk.calls.is_empty() {
-            let modifiers: Vec<_> = children(member)
-                .filter(|n| n.kind() == "modifier")
-                .map(|n| text(n, source))
-                .collect();
             let setup = !method
                 && params.is_empty()
                 && walk.effects.is_empty()
                 && walk.calls.iter().all(|call| call.construction);
             walk.class.methods.push(Method {
                 setup,
+                static_constructor,
                 name: field(member, "name", source).into(),
                 site: Site::new(file, member.start_position().row + 1),
                 params,
