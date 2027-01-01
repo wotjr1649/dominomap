@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{Changed, Facts, Update, merge_types};
 use crate::{
-    csharp,
+    csharp::{
+        self,
+        lookup::{Declarations, namespace_of},
+    },
     graph::{
         Classes, Graph, Site, SqlTargets, constructions, leading, method_names, receiver_type,
     },
@@ -30,9 +33,13 @@ pub(super) struct Summary {
 #[derive(Default, Deserialize, Serialize)]
 struct Names {
     declared: Vec<String>,
-    // Called here on a receiver whose type this file alone does not give.
+    // Called here on a receiver that no part of the class can type by itself.
     // `base T` marks a class `T` that calls `base(...)`.
     unknown: Vec<String>,
+    // Fields and properties, as (class, member).
+    typed: Vec<(String, String)>,
+    // Calls as (class, receiver, method) that another part's member can type.
+    open: Vec<(String, String, String)>,
 }
 
 fn names(types: &csharp::Types) -> Names {
@@ -41,19 +48,29 @@ fn names(types: &csharp::Types) -> Names {
             .into_iter()
             .collect();
     declared.sort_unstable();
-    let mut unknown: Vec<_> = types
-        .iter()
-        .flat_map(|(owner, class)| {
-            class
-                .methods
-                .iter()
-                .flat_map(|m| &m.calls)
-                .filter(move |call| {
-                    !call.construction && receiver_type(owner, class, call).is_none()
-                })
-                .map(|call| call.name.clone())
-        })
-        .collect();
+    let mut unknown = Vec::new();
+    let mut open = Vec::new();
+    let mut typed = Vec::new();
+    for (owner, class) in types {
+        // Only a partial class takes members from another file.
+        if class.partial {
+            let members = class.fields.keys().chain(class.properties.keys());
+            typed.extend(members.map(|member| (owner.clone(), member.clone())));
+        }
+        for call in class.methods.iter().flat_map(|m| &m.calls) {
+            if call.construction || receiver_type(owner, class, call).is_some() {
+                continue;
+            }
+            let bare = !call.hidden && !call.receiver.contains('.');
+            if class.partial && call.local_type.is_none() && bare {
+                open.push((owner.clone(), call.receiver.clone(), call.name.clone()));
+            } else {
+                unknown.push(call.name.clone());
+            }
+        }
+    }
+    open.sort_unstable();
+    open.dedup();
     unknown.extend(
         types
             .iter()
@@ -68,7 +85,12 @@ fn names(types: &csharp::Types) -> Names {
     );
     unknown.sort_unstable();
     unknown.dedup();
-    Names { declared, unknown }
+    Names {
+        declared,
+        unknown,
+        typed,
+        open,
+    }
 }
 
 pub(super) struct Cache<'db> {
@@ -234,12 +256,16 @@ pub(super) fn update(
     }
     // An older reader stored these facts, so even methods with equal facts can
     // have other links now. Compare the whole graph.
-    let mut known = db.prepare("SELECT EXISTS(SELECT 1 FROM csharp_names WHERE hash=?)")?;
+    let mut known = db.prepare("SELECT names FROM csharp_names WHERE hash=?")?;
     for (path, hash) in previous {
-        if path.to_ascii_lowercase().ends_with(".cs")
-            && !known.query_row([hash], |r| r.get::<_, bool>(0))?
-        {
-            return Ok(None);
+        if path.to_ascii_lowercase().ends_with(".cs") {
+            let mut rows = known.query([hash])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            if serde_json::from_slice::<Names>(row.get_ref(0)?.as_blob()?).is_err() {
+                return Ok(None);
+            }
         }
     }
     let summaries = summaries(
@@ -256,6 +282,11 @@ pub(super) fn update(
     let mut old_names = HashSet::new();
     let mut names = HashSet::new();
     let mut unknown = HashSet::new();
+    let mut typed = HashSet::new();
+    let mut open = Vec::new();
+    let mut declared = Declarations::default();
+    let mut old_namespaces = HashSet::new();
+    let mut namespaces = HashSet::new();
     let mut membership = Vec::new();
     for (path, hash) in &paths {
         let owners = if deleted.contains(path) {
@@ -273,12 +304,27 @@ pub(super) fn update(
             let summary = &summaries[previous.get(path).unwrap_or(hash)];
             old_calls.extend(summary.calls.iter().cloned());
             old_names.extend(summary.names.declared.iter().cloned());
+            for links in &summary.links {
+                let namespace = namespace_of(&links.name);
+                old_namespaces.extend(prior.iter().map(|p| (p.clone(), namespace.to_owned())));
+            }
         }
         if !owners.is_empty() {
             let summary = &summaries[hash];
             calls.extend(summary.calls.iter().cloned());
             names.extend(summary.names.declared.iter().cloned());
             unknown.extend(summary.names.unknown.iter().cloned());
+            for links in &summary.links {
+                let namespace = namespace_of(&links.name);
+                namespaces.extend(owners.iter().map(|p| (p.clone(), namespace.to_owned())));
+            }
+            for project in &owners {
+                let types = summary.links.iter().map(|links| links.name.as_str());
+                declared.add(project, types);
+                let members = summary.names.typed.iter();
+                typed.extend(members.map(|(class, member)| (project.clone(), class, member)));
+            }
+            open.extend((summary.names.open.iter()).map(|call| (owners.clone(), call)));
         }
         // A shared file can contribute to multiple partial classes. Join its
         // old and new owners even when the file itself has not changed.
@@ -304,6 +350,16 @@ pub(super) fn update(
     // projects. A change can wake a caller for which no old edge exists.
     if old_calls != calls {
         return Ok(None);
+    }
+    // A namespace that appears or disappears changes what a dotted name or a
+    // `using` target means, also where no declared type name changes.
+    if old_namespaces != namespaces {
+        return Ok(None);
+    }
+    for (owners, (class, receiver, name)) in open {
+        if !(owners.iter()).all(|p| typed.contains(&(p.clone(), class, receiver))) {
+            unknown.insert(name.clone());
+        }
     }
     // Any part can name the base that a `base(...)` call needs.
     let bases: HashSet<&str> = old_names
@@ -338,7 +394,7 @@ pub(super) fn update(
     membership.retain(|m| groups.selected.contains(&m.group));
     let mut plan = classes::plan(&membership, &summaries, previous, old, projects);
     let mut changed = Changed {
-        projects: true,
+        code: true,
         ..Changed::default()
     };
     if before.is_none() {
@@ -384,7 +440,7 @@ pub(super) fn update(
                         .extend(types.keys().map(|name| (project.clone(), name.clone())));
                 }
             }
-            merge_types(&mut classes, path, &owners, types);
+            merge_types(&mut classes, path, &owners, types, &declared, projects);
         }
     }
     for class in classes.values_mut() {

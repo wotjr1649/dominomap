@@ -184,7 +184,12 @@ fn every_handler_and_hidden_call_is_followed_or_reported() {
         );
     }
     assert!(out.contains("Demo.Validator.Maybe\tconfirmed"), "{out}");
-    for receiver in ["audit.Record", "OrderRepository.Store", "repo.Store"] {
+    // A type name is a receiver: the static method is followed.
+    assert!(
+        out.contains("Demo.OrderRepository.Store\tconfirmed"),
+        "{out}"
+    );
+    for receiver in ["audit.Record", "repo.Store"] {
         let reason = format!("Receiver type unknown for {receiver}");
         assert!(
             out.lines()

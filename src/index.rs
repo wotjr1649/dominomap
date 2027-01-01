@@ -13,8 +13,8 @@ use std::{
 };
 
 use crate::{
-    csharp,
-    graph::{Graph, method_names, receiver_type},
+    csharp::{self, lookup::Declarations},
+    graph::{Graph, constructions, method_names},
     project,
     scope::Scope,
     search::{Search, Span},
@@ -66,8 +66,9 @@ impl Facts {
     }
 }
 
-// Track old and new symbol names. A deleted definition can change an unchanged
-// caller's resolution just as an added definition can.
+// What a refresh must compare again. A type, namespace or directive can change
+// what an unchanged caller's names mean, so a full comparison after any C# or
+// project edit takes every class.
 #[derive(Default)]
 pub(crate) struct Changed {
     pub(crate) read_only: HashSet<(String, String)>,
@@ -75,11 +76,9 @@ pub(crate) struct Changed {
     methods: HashMap<(String, String), Vec<bool>>,
     // In unchanged callers, only rebind these (receiver type, method) pairs.
     pub(crate) rebind: HashMap<(String, String), HashSet<(String, String)>>,
-    classes: HashSet<String>,
-    // Method names in changed files. An unknown receiver is reported by name.
-    names: HashSet<String>,
+    // Old and new SQL names in changed files.
     sql: HashSet<String>,
-    projects: bool,
+    code: bool,
 }
 
 impl Changed {
@@ -88,40 +87,18 @@ impl Changed {
     }
 
     fn mark(&mut self, facts: &Facts) {
-        match facts {
-            Facts::Project(_) => self.projects = true,
-            Facts::CSharp(types) => {
-                self.names.extend(method_names(
-                    types.iter().map(|(name, class)| (name.as_str(), class)),
-                ));
-                for (name, class) in types {
-                    self.classes.insert(short(name).into());
-                    self.classes.extend(
-                        class
-                            .methods
-                            .iter()
-                            .flat_map(|m| &m.calls)
-                            .filter(|call| call.construction)
-                            .map(|call| call.name.clone()),
-                    );
-                    // Adding/removing a service also changes its contract's outgoing edge.
-                    self.classes
-                        .extend(class.bases.iter().map(|b| csharp::base_name(b).to_owned()));
-                }
-            }
-            Facts::Sql(facts) => {
-                // Writing or dropping a reference can add, rename or remove a
-                // table without a definition, which moves other references.
-                for name in facts
-                    .tables
-                    .iter()
-                    .chain(&facts.views)
-                    .map(|(name, _)| name.as_str())
-                    .chain(facts.procedures.iter().map(|proc| proc.name.as_str()))
-                    .chain(facts.table_names())
-                {
-                    self.sql.insert(sql::short_name(name).to_ascii_lowercase());
-                }
+        if let Facts::Sql(facts) = facts {
+            // Writing or dropping a reference can add, rename or remove a
+            // table without a definition, which moves other references.
+            for name in facts
+                .tables
+                .iter()
+                .chain(&facts.views)
+                .map(|(name, _)| name.as_str())
+                .chain(facts.procedures.iter().map(|proc| proc.name.as_str()))
+                .chain(facts.table_names())
+            {
+                self.sql.insert(sql::short_name(name).to_ascii_lowercase());
             }
         }
     }
@@ -133,26 +110,8 @@ impl Changed {
             .contains(&sql::short_name(name).to_ascii_lowercase())
     }
 
-    pub fn affects(&self, name: &str, class: &csharp::Class) -> bool {
-        let changed = |name: &str| self.classes.contains(short(name));
-        self.projects
-            || changed(name)
-            || class.methods.iter().flat_map(|m| &m.calls).any(|call| {
-                self.names.contains(&call.name) && receiver_type(name, class, call).is_none()
-            })
-            || class
-                .bases
-                .iter()
-                .map(|base| csharp::base_type(base))
-                .chain(class.channel.iter().map(String::as_str))
-                .chain(class.fields.values().map(String::as_str))
-                .any(changed)
-            || class
-                .methods
-                .iter()
-                .flat_map(|m| &m.calls)
-                .filter_map(|c| c.local_type.as_deref())
-                .any(changed)
+    pub fn affects(&self, class: &csharp::Class) -> bool {
+        self.code
             || class
                 .commands
                 .values()
@@ -160,10 +119,6 @@ impl Changed {
                 .filter_map(|cmd| cmd.procedure.as_ref())
                 .any(|(proc, _)| self.sql(&sql::command_name(proc)))
     }
-}
-
-fn short(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 #[derive(Default)]
@@ -263,7 +218,7 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v8\0"),
+        "cs" => sum.update(b"evidence-v9\0"),
         "csproj" => sum.update(b"project-v2\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v6\0"),
@@ -360,28 +315,33 @@ fn projects(db: &Connection) -> Result<project::Projects> {
     Ok(project::Projects::new(manifests))
 }
 
+// Merge one file's classes into each project that compiles it. Each project
+// looks names up among its own declarations and those it references.
 fn merge_types(
     classes: &mut crate::graph::Classes,
     file: &str,
     owners: &[String],
-    types: impl IntoIterator<Item = (String, csharp::Class)>,
+    types: csharp::Types,
+    declared: &Declarations,
+    projects: &project::Projects,
 ) {
     let Some((last, others)) = owners.split_last() else {
         return;
     };
-    for (name, mut class) in types {
-        class.set_file(file);
-        for project in others {
+    let mut add = |project: &String, mut types: csharp::Types| {
+        declared.resolve(projects, project, &mut types);
+        for (name, mut class) in types {
+            class.set_file(file);
             classes
-                .entry((project.clone(), name.clone()))
+                .entry((project.clone(), name))
                 .or_default()
-                .merge(class.clone());
+                .merge(class);
         }
-        classes
-            .entry((last.clone(), name))
-            .or_default()
-            .merge(class);
+    };
+    for project in others {
+        add(project, types.clone());
     }
+    add(last, types);
 }
 
 pub(crate) fn refresh(
@@ -405,6 +365,7 @@ pub(crate) fn refresh(
     let mut previous = BTreeMap::new();
     let mut before_projects = None;
     let mut existing_only = !reset;
+    let mut code_added = false;
     let mut failures = Vec::new();
     let mut queries = ContentQueries {
         exists: db.prepare("SELECT EXISTS(SELECT 1 FROM contents WHERE hash=?)")?,
@@ -460,6 +421,7 @@ pub(crate) fn refresh(
             touched.insert(before.clone());
         } else {
             existing_only = false;
+            code_added |= !path.to_ascii_lowercase().ends_with(".sql");
         }
         save.execute(params![path, hash])?;
         touched.insert(hash);
@@ -552,7 +514,7 @@ pub(crate) fn refresh(
         return Ok(Some(update));
     }
     let mut changed = Changed {
-        projects: reset || sql_count < previous.len(),
+        code: reset || code_added || sql_count < previous.len(),
         ..Changed::default()
     };
     let mut facts = BTreeMap::new();
@@ -585,66 +547,46 @@ pub(crate) fn refresh(
     let projects = &scan.projects;
     let mut classes = BTreeMap::<(String, String), csharp::Class>::new();
     let mut sql = Vec::new();
+    let mut sources = Vec::new();
+    let mut declared = Declarations::default();
     for (file, hash) in &paths {
         match &facts[hash] {
             Facts::Project(_) => {}
             Facts::Sql(objects) => sql.push((file.as_str(), objects)),
             Facts::CSharp(types) => {
-                merge_types(
-                    &mut classes,
-                    file,
-                    &projects.owners(file),
-                    types
-                        .iter()
-                        .map(|(name, class)| (name.clone(), class.clone())),
-                );
-            }
-        }
-    }
-    for class in classes.values_mut() {
-        class.finish_controls();
-    }
-    // A partial implementation can declare the contract and its methods in
-    // separate files. Changes on either side invalidate the contract binding.
-    for ((_, name), class) in &classes {
-        if changed.classes.contains(short(name)) {
-            changed
-                .classes
-                .extend(class.bases.iter().map(|b| csharp::base_name(b).to_owned()));
-        }
-    }
-    // The nearest eligible method may change in any ancestor, including when
-    // a base file disappears. Invalidate all descendants of a changed type.
-    // A constructor that only constructs likewise depends on what it constructs,
-    // which decides whether it is in the graph at all.
-    let mut descendants = BTreeMap::<&str, Vec<&str>>::new();
-    for ((_, name), class) in &classes {
-        let built = class
-            .methods
-            .iter()
-            .filter(|m| m.setup)
-            .flat_map(|m| &m.calls)
-            .map(|call| call.name.as_str());
-        for used in class
-            .bases
-            .iter()
-            .map(|b| csharp::base_name(b))
-            .chain(built)
-        {
-            descendants.entry(used).or_default().push(short(name));
-        }
-    }
-    let mut pending: Vec<_> = changed.classes.iter().cloned().collect();
-    while let Some(parent) = pending.pop() {
-        if let Some(children) = descendants.get(parent.as_str()) {
-            for child in children {
-                if changed.classes.insert((*child).to_owned()) {
-                    pending.push((*child).to_owned());
+                let owners = projects.owners(file);
+                for project in &owners {
+                    declared.add(project, types.keys().map(String::as_str));
+                }
+                if !owners.is_empty() {
+                    sources.push((file, owners, types));
                 }
             }
         }
     }
+    // As a partial refresh does, read these names from what each file wrote.
+    let written = || sources.iter().flat_map(|(_, _, types)| types.iter());
+    let constructed = constructions(written().map(|(_, class)| class));
+    let names = method_names(written().map(|(name, class)| (name.as_str(), class)));
+    for (file, owners, types) in &sources {
+        merge_types(
+            &mut classes,
+            file,
+            owners,
+            (*types).clone(),
+            &declared,
+            projects,
+        );
+    }
+    for class in classes.values_mut() {
+        class.finish_controls();
+    }
     Ok(Some(Update::Full(Graph::build(
-        &classes, &sql, projects, &changed,
+        &classes,
+        &sql,
+        projects,
+        &changed,
+        &constructed,
+        &names,
     ))))
 }

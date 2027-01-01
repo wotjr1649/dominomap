@@ -1,12 +1,12 @@
 //! Declaration-only facts for receiver and inheritance lookups.
 //! The content key is shared across paths. Attach paths when merging the
 //! selected project, just as for a complete class body.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    csharp::{Class, Method, Types},
+    csharp::{Class, Method, Types, lookup::Using},
     graph::Site,
 };
 
@@ -16,6 +16,19 @@ struct Declaration {
     contract: bool,
     channel: Option<String>,
     methods: Vec<Signature>,
+    // Members that other classes can reach, and what lookup needs to type them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    statics: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    events: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hidden: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    usings: Vec<Using>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +41,8 @@ struct Signature {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     static_constructor: bool,
     inheritable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_static: bool,
     operation: bool,
 }
 
@@ -46,9 +61,19 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     constructor: m.constructor,
                     static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
+                    is_static: m.is_static,
                     operation: m.operation,
                 })
                 .collect();
+            let reachable = |member: &&String| !class.private.contains(*member);
+            let typed = |members: &BTreeMap<String, String>| {
+                (members.iter())
+                    .filter(|(member, _)| reachable(member))
+                    .map(|(member, ty)| (member.clone(), ty.clone()))
+                    .collect()
+            };
+            let named =
+                |members: &BTreeSet<String>| members.iter().filter(reachable).cloned().collect();
             (
                 name,
                 Declaration {
@@ -56,6 +81,12 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     contract: class.contract,
                     channel: class.channel.clone(),
                     methods,
+                    fields: typed(&class.fields),
+                    properties: typed(&class.properties),
+                    statics: named(&class.statics),
+                    events: named(&class.events),
+                    hidden: class.hidden.clone(),
+                    usings: class.usings.clone(),
                 },
             )
         })
@@ -80,6 +111,7 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     setup: false,
                     static_constructor: m.static_constructor,
                     inheritable: m.inheritable,
+                    is_static: m.is_static,
                     operation: m.operation,
                     calls: Vec::new(),
                     effects: Vec::new(),
@@ -92,6 +124,12 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     contract: class.contract,
                     channel: class.channel,
                     methods,
+                    fields: class.fields,
+                    properties: class.properties,
+                    statics: class.statics,
+                    events: class.events,
+                    hidden: class.hidden,
+                    usings: class.usings,
                     ..Class::default()
                 },
             )

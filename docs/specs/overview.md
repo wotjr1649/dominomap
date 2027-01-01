@@ -43,11 +43,23 @@ Without project files, treat C# files as one source-only project. When project f
 
 For edits and deletions limited to C# and project inputs, [select affected classes](../class-refresh.md) inside the old and new connected project groups. Identify classes by project and qualified type name. Refresh declarations that share a file or form one partial class together. Reconnect affected callers and use other required method declarations as read-only destinations. Reuse stored SQL declarations.
 
-Cache constructor call names, method names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed and listed base names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller. The same applies when a constructor that a `base(...)` call could answer to appears or disappears, or a constructor that only creates objects gains or loses something to follow.
+Cache constructor call names, method names, declared class names, `using` directives, possible receiver types, member types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Select callers through every name that a written type could stand for, so a changed type, directive or member reaches files that were not edited. Compare the full graph on mixed SQL changes, added paths, a namespace that appears or disappears, or a change in the global set of constructed and listed base names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller. The same applies when a constructor that a `base(...)` call could answer to appears or disappears, or a constructor that only creates objects gains or loses something to follow.
 
 For eligible C# edits, [narrow the selected classes to methods](../method-refresh.md#method-selection). A body-only edit updates its outgoing links. A declaration change also rechecks callers of the old and new names, including unresolved calls and all overload candidates. SQLite stores possible receiver types and called names per method. Keep the class plan when declarations or evidence cannot be separated safely.
 
 For an unchanged ordinary caller, [rebind only calls to affected declarations](../fanout-refresh.md#call-selection). Preserve other calls in the same method, including calls on the same line. Share overload selections only for equivalent lookups within one refresh. Emit evidence and row state separately for each call.
+
+## Type names and receivers
+
+Look up a type name as C# does, from the namespace around the code outwards. At each level, the types and namespaces declared there come first, then the aliases and `using` directives written at that level. Directives at the top of a file belong to the outermost level and apply to that file only. A dotted name can start at an enclosing namespace, and `global::` starts at the root. These rules cover receivers, base classes, constructors, WCF contracts and adapters.
+
+Types that match at the same level give inferred links marked `several types match`. Among types of one full name, the caller's own project comes before its references.
+
+A receiver takes the declared type of a local, a parameter, or a field or property of the class. It can also take the type of a field or property that a scanned base lets derived classes see. `Type.Method()` follows a static method, and `Type.Member.Method()` needs a static field or property that the caller can see.
+
+A name that the class or the method declares is not read as a type. This includes members, nested types, type parameters and the names that `foreach`, `catch`, `using`, patterns, `out var`, lambdas, queries and deconstruction introduce. A base outside the sources could declare the name too. A static call from a class that lists an unscanned base or interface is therefore inferred and says so, unless it starts with `global::`.
+
+Nested types, `using static`, `global using` and casts are not followed. Only scanned types take part, so a scanned type can be chosen where the compiler would take one of the same name from a library.
 
 ## Search and output
 
