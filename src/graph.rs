@@ -350,12 +350,18 @@ impl<'a> Selection<'a> {
         if let Some(best) = options.iter().map(score).max() {
             options.retain(|other| score(other) == best);
         }
-        // A construction calls an instance constructor where one matches.
+        // A construction calls an instance constructor where one matches. It sets
+        // aside only the static constructor of its own project and type.
         let mut statics = Vec::new();
-        if call.construction && options.iter().any(|t| !t.method.static_constructor) {
-            (statics, options) = options
-                .into_iter()
-                .partition(|t| t.method.static_constructor);
+        if call.construction {
+            let instances: Vec<_> = options
+                .iter()
+                .filter(|t| !t.method.static_constructor)
+                .map(|t| (t.project, t.owner))
+                .collect();
+            (statics, options) = options.into_iter().partition(|t| {
+                t.method.static_constructor && instances.contains(&(t.project, t.owner))
+            });
         }
         Self {
             incompatible: had_candidates && options.is_empty(),

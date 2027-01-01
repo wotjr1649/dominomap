@@ -151,7 +151,15 @@ fn declarations(
             };
             if let Some(body) = declaration.child_by_field_name("body") {
                 header_comments(source, spans, declaration.start_byte(), body.start_byte());
-                analyze(parser, source, body, &payloads, 0, &mut proc, &mut literals);
+                analyze(
+                    parser,
+                    source,
+                    body,
+                    &payloads,
+                    (0, None),
+                    &mut proc,
+                    &mut literals,
+                );
             } else {
                 proc.gaps.push(Gap {
                     line,
@@ -314,7 +322,9 @@ fn analyze(
     src: &str,
     body: Node<'_>,
     payloads: &[DynamicSql],
-    depth: usize,
+    // Nesting depth, and the placeholder an enclosing batch put in place of
+    // text that is only known at run time.
+    (depth, opaque): (usize, Option<&str>),
     proc: &mut Procedure,
     // Damaged SQL found inside literals, at lines of `src`.
     damaged: &mut Vec<Gap>,
@@ -362,16 +372,22 @@ fn analyze(
         let sql = payload
             .and_then(|p| std::str::from_utf8(&p.text).ok())
             .unwrap_or(&text.sql);
-        if depth >= MAX_NESTING || sql.trim() == dynamic::UNKNOWN.to_string() {
+        // The text of a nested literal already holds the outer placeholder.
+        let inherited = opaque.filter(|m| sql.contains(m));
+        if depth >= MAX_NESTING
+            || sql.trim() == dynamic::UNKNOWN.to_string()
+            || inherited == Some(sql.trim())
+        {
             out.push(site);
             return;
         }
         // A runtime fragment acts as a single opaque identifier. Never
         // publish that identifier, including when it supplies just a suffix.
-        let mut marker = String::from("__dm_unknown__");
+        let runtime = inherited.is_some() || sql.contains(dynamic::UNKNOWN);
+        let mut marker = String::from(inherited.unwrap_or("__dm_unknown__"));
         let mut projected = String::new();
         let batch = if sql.contains(dynamic::UNKNOWN) {
-            while sql.contains(&marker) {
+            while inherited.is_none() && sql.contains(&marker) {
                 marker.push('_');
             }
             for ch in sql.chars() {
@@ -403,12 +419,12 @@ fn analyze(
             batch,
             tree.root_node(),
             &inner,
-            depth + 1,
+            (depth + 1, runtime.then_some(marker.as_str())),
             &mut nested,
             &mut unread,
         );
         // A runtime fragment can make sound SQL look damaged here.
-        if !sql.contains(dynamic::UNKNOWN) {
+        if !runtime {
             let mut found = Vec::new();
             errors(tree.root_node(), &mut found);
             unread.extend(found.into_iter().map(|node| syntax_gap(batch, node)));
@@ -428,9 +444,7 @@ fn analyze(
                 .or_else(|| text.origins.get(line - 1).copied())
                 .unwrap_or(site.line)
         };
-        let known = |name: String| {
-            (!sql.contains(dynamic::UNKNOWN) || !name.contains(&marker)).then_some(name)
-        };
+        let known = |name: String| (!runtime || !name.contains(&marker)).then_some(name);
         let before = out.len();
         for access in nested.accesses {
             let mut edge = site.clone();

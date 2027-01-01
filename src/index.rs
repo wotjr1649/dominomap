@@ -259,7 +259,7 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
         "csproj" => sum.update(b"project-v2\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v3\0"),
-            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v3\0"),
+            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v4\0"),
         },
         _ => {}
     }

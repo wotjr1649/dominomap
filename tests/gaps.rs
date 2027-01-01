@@ -1004,3 +1004,90 @@ fn a_static_constructor_does_not_link_to_itself() {
         "{out}"
     );
 }
+
+// Two referenced libraries declare the same type. One has only a static constructor.
+fn check_competing_types(instance_side: &str) -> String {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let reference =
+        |name: &str| format!(r#"<ProjectReference Include="..\\{name}\\{name}.csproj" />"#);
+    for name in ["App", "Quiet", "Built"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    write(
+        root,
+        "App/App.csproj",
+        &format!(
+            "<Project><ItemGroup>{}{}</ItemGroup></Project>",
+            reference("Quiet"),
+            reference("Built")
+        ),
+    );
+    write(root, "Quiet/Quiet.csproj", "<Project/>");
+    write(root, "Built/Built.csproj", "<Project/>");
+    write(root, "App/Panel.cs", OPENER);
+    write(root, "App/Loader.cs", LOADER);
+    write(
+        root,
+        "Quiet/Child.cs",
+        "namespace Demo { class Child { static Child() { Warm(); } static void Warm() { } } }",
+    );
+    write(
+        root,
+        "Built/Child.cs",
+        &format!(
+            "namespace Demo {{ class Child {{ {instance_side} static void Warm() {{ }} void Load() {{ }} }} }}"
+        ),
+    );
+    ok(root, &["trace", "Open"]);
+    write(root, "App/Panel.cs", &format!("{OPENER}\n// edited\n"));
+    refreshed(root, &["trace", "Open"]).0
+}
+
+#[test]
+fn a_static_constructor_of_another_type_stays_a_candidate() {
+    let instance = "public Child() { this.Load(); }";
+    let both = "static Child() { Warm(); } public Child() { this.Load(); }";
+    for instance_side in [instance, both] {
+        let out = check_competing_types(instance_side);
+        let found: Vec<_> = out
+            .lines()
+            .filter(|l| l.contains("Demo.Panel.OnOpen\t") && l.contains("Demo.Child.Child"))
+            .collect();
+        for project in ["Quiet", "Built"] {
+            assert!(
+                found
+                    .iter()
+                    .any(|l| l.contains(&format!("[{project}/{project}.csproj] Demo.Child.Child"))),
+                "{out}"
+            );
+        }
+        assert!(found.iter().all(|l| l.contains("\tinferred\t")), "{out}");
+    }
+}
+
+#[test]
+fn runtime_text_stays_unknown_inside_nested_literals() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let procedures = "CREATE PROC dbo.Run @cols nvarchar(max) AS\n\
+         EXEC(N'EXEC(N''UPDATE dbo.Shelf SET ' + @cols + N''')');\n\
+         EXEC(N'EXEC(N''EXEC(N''''UPDATE dbo.Shelf SET ' + @cols + N''''')'')');\n\
+         EXEC(N'EXEC sp_executesql N''UPDATE dbo.Shelf SET ' + @cols + N'''');\n\
+         EXEC(N'DECLARE @s nvarchar(max) = N''UPDATE dbo.Shelf SET ' + @cols + N'''; EXEC(@s)');\n\
+         EXEC(N'EXEC(N''' + @cols + N''')');\n";
+    write(root, "Shelf.sql", SHELF);
+    write(root, "Run.sql", procedures);
+    let (out, err) = ok(root, &["impact", "dbo.Shelf"]);
+    assert!(!out.contains("unread"), "{out}{err}");
+    // Fixed text is still judged, beside runtime text or on its own.
+    write(
+        root,
+        "Run.sql",
+        "CREATE PROC dbo.Run @id nvarchar(max) AS\n\
+         EXEC(N'EXEC(N''DELETE dbo.Shelf WHERE ('')');\n\
+         EXEC(N'EXEC(N''SELECT FROM WHERE''); SELECT id FROM dbo.Shelf WHERE id = ' + @id);\n",
+    );
+    let (out, err) = refreshed(root, &["impact", "dbo.Shelf"]);
+    assert!(out.contains("unread SQL parts 2"), "{out}{err}");
+}
