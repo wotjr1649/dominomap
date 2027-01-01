@@ -2,6 +2,13 @@
 
 These choices guide the initial design. The [overview](overview.md) defines the scope.
 
+## Keep what can be read from a damaged SQL file
+- **Decided** by the owner on 2027-01-01.
+- **Why** A procedure in a damaged file could disappear from an answer without any sign. Keeping the readable parts means one damaged file does not block every query.
+- **Alternatives** Aborting the whole refresh was rejected.
+- **Results** Report each part that could not be read with its file and line, and count those parts in every summary. An answer with such a count can be incomplete.
+- **Rule** [SQL evidence](overview.md#sql-evidence).
+
 ## Check all content on every query with up to eight threads
 - **Decided** by the owner on 2027-01-01.
 - **Why** Reading and hashing every eligible file dominated unchanged queries. An edit can keep a file's size and timestamps, so only its content shows whether it changed.

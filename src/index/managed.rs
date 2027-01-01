@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, Statement, params};
+use serde::{Deserialize, Serialize};
 
 use super::{Changed, Facts, Update, merge_types};
 use crate::{
     csharp,
-    graph::{Classes, Graph, Site, SqlTargets, constructions},
+    graph::{Classes, Graph, Site, SqlTargets, constructions, method_names, receiver_type},
     project::{Projects, path_key},
     sql::{command_name, short_name},
 };
@@ -20,6 +21,36 @@ pub(super) struct Summary {
     calls: Vec<String>,
     links: Vec<classes::Links>,
     method_calls: Vec<u8>,
+    names: Names,
+}
+
+// Method names that decide which unknown receivers are reported.
+#[derive(Default, Deserialize, Serialize)]
+struct Names {
+    declared: Vec<String>,
+    // Called here on a receiver whose type this file alone does not give.
+    unknown: Vec<String>,
+}
+
+fn names(types: &csharp::Types) -> Names {
+    let mut declared: Vec<_> = method_names(types.values()).into_iter().collect();
+    declared.sort_unstable();
+    let mut unknown: Vec<_> = types
+        .iter()
+        .flat_map(|(owner, class)| {
+            class
+                .methods
+                .iter()
+                .flat_map(|m| &m.calls)
+                .filter(move |call| {
+                    !call.construction && receiver_type(owner, class, call).is_none()
+                })
+                .map(|call| call.name.clone())
+        })
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    Names { declared, unknown }
 }
 
 pub(super) struct Cache<'db> {
@@ -27,6 +58,7 @@ pub(super) struct Cache<'db> {
     links: Statement<'db>,
     signatures: Statement<'db>,
     methods: Statement<'db>,
+    names: Statement<'db>,
 }
 
 impl<'db> Cache<'db> {
@@ -39,6 +71,7 @@ impl<'db> Cache<'db> {
                 .prepare("INSERT OR IGNORE INTO csharp_signatures(hash,signatures) VALUES(?,?)")?,
             methods: db
                 .prepare("INSERT OR IGNORE INTO csharp_method_calls(hash,calls) VALUES(?,?)")?,
+            names: db.prepare("INSERT OR IGNORE INTO csharp_names(hash,names) VALUES(?,?)")?,
         })
     }
 
@@ -54,10 +87,14 @@ impl<'db> Cache<'db> {
             .execute(params![hash, signatures::encode(types)?])?;
         let method_calls = methods::encode(types)?;
         self.methods.execute(params![hash, method_calls])?;
+        let names = names(types);
+        self.names
+            .execute(params![hash, serde_json::to_vec(&names)?])?;
         Ok(Summary {
             calls,
             links,
             method_calls,
+            names,
         })
     }
 }
@@ -79,9 +116,10 @@ fn summaries<'a>(
 ) -> Result<HashMap<Vec<u8>, Summary>> {
     let mut all = HashMap::<Vec<u8>, Summary>::new();
     let mut cached = db.prepare(
-        "SELECT c.hash,c.names,k.links FROM csharp_constructors c
+        "SELECT c.hash,c.names,k.links,n.names FROM csharp_constructors c
                                  JOIN csharp_classes k ON k.hash=c.hash
-                                 JOIN csharp_signatures s ON s.hash=c.hash",
+                                 JOIN csharp_signatures s ON s.hash=c.hash
+                                 JOIN csharp_names n ON n.hash=c.hash",
     )?;
     let mut rows = cached.query([])?;
     while let Some(row) = rows.next()? {
@@ -91,6 +129,7 @@ fn summaries<'a>(
                 calls: serde_json::from_slice(row.get_ref(1)?.as_blob()?)?,
                 links: serde_json::from_slice(row.get_ref(2)?.as_blob()?)?,
                 method_calls: Vec::new(),
+                names: serde_json::from_slice(row.get_ref(3)?.as_blob()?)?,
             },
         );
     }
@@ -175,6 +214,16 @@ pub(super) fn update(
             paths.insert(path.clone(), hash.clone());
         }
     }
+    // An older reader stored these facts, so even methods with equal facts can
+    // have other links now. Compare the whole graph.
+    let mut known = db.prepare("SELECT EXISTS(SELECT 1 FROM csharp_names WHERE hash=?)")?;
+    for (path, hash) in previous {
+        if path.to_ascii_lowercase().ends_with(".cs")
+            && !known.query_row([hash], |r| r.get::<_, bool>(0))?
+        {
+            return Ok(None);
+        }
+    }
     let summaries = summaries(
         db,
         paths.values().chain(
@@ -186,6 +235,9 @@ pub(super) fn update(
     )?;
     let mut old_calls = HashSet::new();
     let mut calls = HashSet::new();
+    let mut old_names = HashSet::new();
+    let mut names = HashSet::new();
+    let mut unknown = HashSet::new();
     let mut membership = Vec::new();
     for (path, hash) in &paths {
         let owners = if deleted.contains(path) {
@@ -200,15 +252,15 @@ pub(super) fn update(
         };
         let prior = earlier.as_ref().unwrap_or(&owners);
         if !prior.is_empty() {
-            old_calls.extend(
-                summaries[previous.get(path).unwrap_or(hash)]
-                    .calls
-                    .iter()
-                    .cloned(),
-            );
+            let summary = &summaries[previous.get(path).unwrap_or(hash)];
+            old_calls.extend(summary.calls.iter().cloned());
+            old_names.extend(summary.names.declared.iter().cloned());
         }
         if !owners.is_empty() {
-            calls.extend(summaries[hash].calls.iter().cloned());
+            let summary = &summaries[hash];
+            calls.extend(summary.calls.iter().cloned());
+            names.extend(summary.names.declared.iter().cloned());
+            unknown.extend(summary.names.unknown.iter().cloned());
         }
         // A shared file can contribute to multiple partial classes. Join its
         // old and new owners even when the file itself has not changed.
@@ -233,6 +285,14 @@ pub(super) fn update(
     // Constructor bodies are gated by a global set, even across disconnected
     // projects. A change can wake a caller for which no old edge exists.
     if old_calls != calls {
+        return Ok(None);
+    }
+    // A name that appears or disappears changes what an unknown receiver
+    // reports, also in methods and files that were not edited.
+    if old_names
+        .symmetric_difference(&names)
+        .any(|name| unknown.contains(name))
+    {
         return Ok(None);
     }
     groups.expand();
@@ -313,7 +373,7 @@ pub(super) fn update(
             }
         }
     }
-    graph.csharp_objects(&classes, projects, &changed, &targets, &calls);
+    graph.csharp_objects(&classes, projects, &changed, &targets, &calls, &names);
     Ok(Some(Update::CSharp {
         graph,
         files,

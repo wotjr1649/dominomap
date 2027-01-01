@@ -148,7 +148,10 @@ fn report(answer: Answer, details: bool, scope: &Scope) {
     for (reason, count) in counts {
         print!(" ({reason} {count})");
     }
-    print!(" | read failures 0 | source");
+    print!(
+        " | read failures 0{} | source",
+        index::unread_summary(&answer.unread)
+    );
     if scope.has_deployment() && !projects.is_empty() {
         for project in projects {
             print!(
@@ -166,6 +169,9 @@ fn report(answer: Answer, details: bool, scope: &Scope) {
             "{}",
             index::exclusion_details(&answer.excluded).trim_start()
         );
+    }
+    if details && !answer.unread.is_empty() {
+        eprintln!("{}", index::unread_details(&answer.unread).trim_start());
     }
     match &answer.rows {
         Rows::Paths(rows) => report_paths(rows, details),

@@ -28,8 +28,13 @@ impl Text {
     }
 
     fn append(&mut self, piece: &Self) {
+        // Adjacent unknown parts are one unknown part. Loop states then settle.
+        let sql = match piece.sql.strip_prefix(UNKNOWN) {
+            Some(rest) if self.sql.ends_with(UNKNOWN) => rest,
+            _ => &piece.sql,
+        };
         // Bound repeated self-concatenation independently of source file size.
-        if self.sql.len() + piece.sql.len() > 8 * 1024 * 1024 {
+        if self.sql.len() + sql.len() > 8 * 1024 * 1024 {
             self.sql = UNKNOWN.into();
             self.origins.truncate(1);
         } else {
@@ -39,7 +44,7 @@ impl Text {
             } else {
                 self.origins.extend(piece.origins.iter().skip(1));
             }
-            self.sql.push_str(&piece.sql);
+            self.sql.push_str(sql);
         }
         self.lines.extend(&piece.lines);
     }
@@ -116,39 +121,182 @@ fn expression(t: &[Token], mut i: usize, env: &Variables, depth: usize) -> (Text
     (out, i)
 }
 
-fn assign(t: &[Token], start: usize, env: &mut Variables) -> usize {
-    let declaration = word(t, start, "DECLARE");
-    let mut i = start + 1;
-    while let Some(key) = variable(t, i) {
-        i += 1;
-        if declaration {
-            if let Some((_, end)) = object_name(t, i) {
-                i = end;
-            }
-            if punctuation(t, i, '(') {
-                i = after_parens(t, i);
-            }
-            env.remove(&key);
+fn starts_statement(t: &[Token], i: usize) -> bool {
+    match t.get(i).map(|token| &token.kind) {
+        Some(Kind::Punctuation(';') | Kind::Boundary) => true,
+        // OFFSET ... ROWS FETCH belongs to its SELECT.
+        Some(Kind::Word(_)) if word(t, i, "FETCH") => {
+            i == 0 || !(word(t, i - 1, "ROWS") || word(t, i - 1, "ROW"))
         }
-        let append = punctuation(t, i, '+') && punctuation(t, i + 1, '=');
-        if append || punctuation(t, i, '=') {
-            let (mut value, end) = expression(t, i + 1 + usize::from(append), env, 0);
-            value.lines.insert(t[start].line);
-            if append {
-                env.entry(key)
-                    .or_insert_with(|| Text::unknown(t[start].line))
-                    .append(&value);
-            } else {
-                env.insert(key, value);
-            }
-            i = end;
+        Some(Kind::Word(name)) => [
+            "ALTER",
+            "BEGIN",
+            "BREAK",
+            "CLOSE",
+            "COMMIT",
+            "CONTINUE",
+            "CREATE",
+            "DEALLOCATE",
+            "DECLARE",
+            "DELETE",
+            "DENY",
+            "DROP",
+            "ELSE",
+            "END",
+            "EXEC",
+            "EXECUTE",
+            "GOTO",
+            "GRANT",
+            "IF",
+            "INSERT",
+            "MERGE",
+            "OPEN",
+            "PRINT",
+            "RAISERROR",
+            "RECEIVE",
+            "RETURN",
+            "REVOKE",
+            "ROLLBACK",
+            "SAVE",
+            "SELECT",
+            "SET",
+            "THROW",
+            "TRUNCATE",
+            "UPDATE",
+            "USE",
+            "WAITFOR",
+            "WHILE",
+        ]
+        .iter()
+        .any(|keyword| name.eq_ignore_ascii_case(keyword)),
+        _ => false,
+    }
+}
+
+// Find where the next statement or one of `clauses` begins. Brackets and CASE
+// expressions are passed over as units.
+fn next_boundary(t: &[Token], mut i: usize, clauses: &[&str]) -> usize {
+    let mut cases = 0;
+    while i < t.len() {
+        if punctuation(t, i, '(') {
+            i = after_parens(t, i);
+            continue;
         }
-        if !punctuation(t, i, ',') {
+        if word(t, i, "CASE") {
+            cases += 1;
+        } else if cases > 0 {
+            if word(t, i, "END") {
+                cases -= 1;
+            }
+        } else if starts_statement(t, i) || clauses.iter().any(|clause| word(t, i, clause)) {
             break;
         }
         i += 1;
     }
     i
+}
+
+fn next_start(t: &[Token], i: usize) -> usize {
+    next_boundary(t, i, &[])
+}
+
+// One entry of an assignment list ends at a comma or where the statement moves on.
+fn item_end(t: &[Token], mut i: usize) -> usize {
+    const CLAUSES: &[&str] = &[
+        "FOR", "FROM", "GROUP", "HAVING", "INTO", "OPTION", "ORDER", "OUTPUT", "UNION", "WHEN",
+        "WHERE",
+    ];
+    let mut cases = 0;
+    while i < t.len() {
+        if punctuation(t, i, '(') {
+            i = after_parens(t, i);
+            continue;
+        }
+        if word(t, i, "CASE") {
+            cases += 1;
+        } else if cases > 0 {
+            if word(t, i, "END") {
+                cases -= 1;
+            }
+        } else if punctuation(t, i, ',')
+            || starts_statement(t, i)
+            || CLAUSES.iter().any(|clause| word(t, i, clause))
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Apply a comma-separated list that starts at `i`. Entries that do not assign a
+// variable, such as columns in UPDATE SET, are passed over.
+fn assign(t: &[Token], mut i: usize, declaration: bool, line: usize, env: &mut Variables) -> usize {
+    loop {
+        if let Some(key) = variable(t, i) {
+            i += 1;
+            if declaration {
+                i += usize::from(word(t, i, "AS"));
+                if let Some((_, end)) = object_name(t, i) {
+                    i = end;
+                }
+                if punctuation(t, i, '(') {
+                    i = after_parens(t, i);
+                }
+                env.remove(&key);
+            }
+            let append = punctuation(t, i, '+') && punctuation(t, i + 1, '=');
+            // `-=`, `.modify(...)` and the like write a value that is not read here.
+            let unread = match t.get(i).map(|x| &x.kind) {
+                Some(Kind::Other) => punctuation(t, i + 1, '='),
+                Some(Kind::Dot) => true,
+                _ => false,
+            };
+            if append || punctuation(t, i, '=') {
+                let (mut value, end) = expression(t, i + 1 + usize::from(append), env, 0);
+                value.lines.insert(line);
+                // An operator after the value means only part of it was read.
+                if matches!(
+                    t.get(end).map(|x| &x.kind),
+                    Some(Kind::Other | Kind::Dot | Kind::Punctuation('='))
+                ) || word(t, end, "COLLATE")
+                {
+                    env.insert(key, Text::unknown(line));
+                } else if append {
+                    env.entry(key)
+                        .or_insert_with(|| Text::unknown(line))
+                        .append(&value);
+                } else {
+                    env.insert(key, value);
+                }
+                // Skip the whole value, including a CASE expression.
+                i += 1 + usize::from(append);
+            } else if unread {
+                env.insert(key, Text::unknown(line));
+            }
+        }
+        i = item_end(t, i);
+        if !punctuation(t, i, ',') {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+// SELECT and RECEIVE can put a row limit before the first assigned variable.
+fn first_variable(t: &[Token], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    i += usize::from(word(t, i, "ALL") || word(t, i, "DISTINCT"));
+    if word(t, i, "TOP") {
+        i = if punctuation(t, i + 1, '(') {
+            after_parens(t, i + 1)
+        } else {
+            i + 2
+        };
+        i += usize::from(word(t, i, "PERCENT"));
+        i += if word(t, i, "WITH") { 2 } else { 0 };
+    }
+    variable(t, i).map(|_| i)
 }
 
 fn execute(t: &[Token], i: usize) -> bool {
@@ -263,71 +411,100 @@ fn legacy_batch(_: usize, text: &Text, site: Execution, out: &mut Vec<Execution>
     }
 }
 
-fn statement_start(t: &[Token], mut i: usize) -> usize {
-    while i < t.len() {
-        if punctuation(t, i, '(') {
-            i = after_parens(t, i);
-        } else if punctuation(t, i, ';')
-            || [
-                "BEGIN",
-                "SET",
-                "DECLARE",
-                "SELECT",
-                "EXEC",
-                "EXECUTE",
-                "IF",
-                "PRINT",
-                "RETURN",
-                "INSERT",
-                "UPDATE",
-                "DELETE",
-                "RAISERROR",
-                "END",
-                "ELSE",
-            ]
-            .iter()
-            .any(|keyword| word(t, i, keyword))
-        {
-            break;
-        } else {
-            i += 1;
+// BEGIN TRANSACTION and its relatives open no block.
+fn block_begin(t: &[Token], i: usize) -> bool {
+    word(t, i, "BEGIN")
+        && ![
+            "TRAN",
+            "TRANSACTION",
+            "DISTRIBUTED",
+            "DIALOG",
+            "CONVERSATION",
+        ]
+        .iter()
+        .any(|next| word(t, i + 1, next))
+}
+
+fn block_end(t: &[Token], start: usize) -> usize {
+    let mut open = 1;
+    for i in start + 1..t.len() {
+        if block_begin(t, i) || word(t, i, "CASE") {
+            open += 1;
+        } else if word(t, i, "END") && !word(t, i + 1, "CONVERSATION") {
+            open -= 1;
+            if open == 0 {
+                // TRY and CATCH form one statement.
+                if word(t, i + 1, "TRY") && block_begin(t, i + 2) {
+                    return block_end(t, i + 2);
+                }
+                return i + 1 + usize::from(word(t, i + 1, "CATCH"));
+            }
         }
     }
-    i
+    t.len()
+}
+
+// DROP ... IF EXISTS is a clause. An IF statement tests a bracketed query.
+fn if_statement(t: &[Token], i: usize) -> bool {
+    word(t, i, "IF") && !(word(t, i + 1, "EXISTS") && !punctuation(t, i + 2, '('))
 }
 
 fn statement_end(t: &[Token], start: usize, depth: usize) -> usize {
     if start >= t.len() || depth > 24 {
         return t.len();
     }
-    if word(t, start, "BEGIN") {
-        let mut open = 1;
-        for i in start + 1..t.len() {
-            if word(t, i, "BEGIN") || word(t, i, "CASE") {
-                open += 1
-            }
-            if word(t, i, "END") {
-                open -= 1;
-                if open == 0 {
-                    return i + 1;
-                }
-            }
-        }
-        return t.len();
+    if block_begin(t, start) {
+        return block_end(t, start);
     }
     if word(t, start, "IF") {
         return branches(t, start, depth + 1).2;
     }
-    if (word(t, start, "SET") || word(t, start, "DECLARE") || word(t, start, "SELECT"))
-        && variable(t, start + 1).is_some()
-    {
-        return assign(t, start, &mut Variables::new());
+    if word(t, start, "WHILE") || word(t, start, "WITH") {
+        return statement_end(t, next_start(t, start + 1), depth + 1);
     }
-    statement_start(t, start + 1)
+    if word(t, start, "MERGE") {
+        let mut i = start + 1;
+        while i < t.len() && !punctuation(t, i, ';') {
+            i = if punctuation(t, i, '(') {
+                after_parens(t, i)
+            } else {
+                i + 1
+            };
+        }
+        return i;
+    }
+    // Some statements contain words that could also begin the next one.
+    let mut own_set = word(t, start, "UPDATE") || word(t, start, "ALTER");
+    let mut own_source = word(t, start, "INSERT");
+    let mut i = next_start(t, start + 1);
+    while i < t.len() {
+        let after = |previous| word(t, i - 1, previous);
+        if word(t, i, "SELECT")
+            && ["UNION", "ALL", "EXCEPT", "INTERSECT"]
+                .into_iter()
+                .any(after)
+            || (word(t, i, "SELECT") || word(t, i, "UPDATE")) && after("FOR")
+        {
+        } else if own_set && word(t, i, "SET") {
+            own_set = false;
+        } else if own_source
+            && (word(t, i, "SELECT")
+                || word(t, i, "EXEC")
+                || word(t, i, "EXECUTE")
+                || matches!(t[i].kind, Kind::Boundary))
+            && !(start..i).any(|k| word(t, k, "VALUES") || word(t, k, "DEFAULT"))
+        {
+            own_source = false;
+        } else {
+            break;
+        }
+        i = next_start(t, i + 1);
+    }
+    i
 }
 
 fn branches(t: &[Token], start: usize, depth: usize) -> (usize, usize, usize) {
-    let then = statement_start(t, start + 1);
+    let then = next_start(t, start + 1);
     let end = statement_end(t, then, depth);
     let otherwise = end + usize::from(punctuation(t, end, ';'));
     if word(t, otherwise, "ELSE") {
@@ -352,70 +529,196 @@ fn merge(paths: &mut Vec<Variables>, other: Vec<Variables>) {
     }
 }
 
-fn scan(
-    t: &[Token],
-    paths: &mut Vec<Variables>,
-    depth: usize,
-    result: &mut Vec<Execution>,
-    read: &mut BatchReader<'_>,
-) {
-    let mut i = 0;
-    while i < t.len() {
-        if word(t, i, "IF") && depth < 24 {
-            let (then, otherwise, end) = branches(t, i, depth);
-            let mut other = paths.clone();
-            scan(&t[then..otherwise], paths, depth + 1, result, read);
-            if otherwise < end {
-                scan(&t[otherwise + 1..end], &mut other, depth + 1, result, read);
-            }
-            merge(paths, other);
-            i = end;
-            continue;
-        }
-        if (word(t, i, "DECLARE") || word(t, i, "SET") || word(t, i, "SELECT"))
-            && variable(t, i + 1).is_some()
+// Variables that the statements in `t` can write.
+fn written(t: &[Token]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut fetched = false;
+    for i in 0..t.len() {
+        fetched =
+            word(t, i, "INTO") || fetched && (variable(t, i).is_some() || punctuation(t, i, ','));
+        let assigned = punctuation(t, i + 1, '=')
+            || punctuation(t, i + 2, '=')
+            || word(t, i + 1, "OUTPUT")
+            || word(t, i + 1, "OUT");
+        if (fetched || assigned)
+            && let Some(name) = variable(t, i)
         {
-            // A SELECT assignment with no matching rows retains its old value.
-            let before = word(t, i, "SELECT").then(|| paths.clone());
-            let mut end = i + 1;
-            for env in paths.iter_mut() {
-                end = assign(t, i, env);
-            }
-            if let Some(before) = before
-                && (word(t, end, "FROM") || word(t, end, "WHERE"))
-            {
-                merge(paths, before);
-            }
-            i = end;
-            continue;
+            names.insert(name);
         }
-        if execute(t, i) {
-            let first = result.len();
-            for env in paths.iter() {
-                let mut references = Vec::new();
-                run(t, i, env, &mut references, read);
-                for reference in references {
-                    if !result[first..].contains(&reference) {
-                        result.push(reference)
+    }
+    names
+}
+
+struct Walk<'a, 'r> {
+    result: Vec<Execution>,
+    read: &'a mut BatchReader<'r>,
+    // States that left the innermost loop through BREAK or CONTINUE.
+    exits: Vec<Variables>,
+    loops: usize,
+}
+
+impl Walk<'_, '_> {
+    // One run through a loop body, from the states that can enter it.
+    fn pass(&mut self, body: &[Token], entry: &[Variables], depth: usize) -> Vec<Variables> {
+        let mut out = entry.to_vec();
+        let outer = std::mem::take(&mut self.exits);
+        self.loops += 1;
+        self.scan(body, &mut out, depth + 1);
+        self.loops -= 1;
+        let exits = std::mem::replace(&mut self.exits, outer);
+        merge(&mut out, exits);
+        out
+    }
+
+    fn repeat(&mut self, body: &[Token], paths: &mut Vec<Variables>, depth: usize) {
+        let first = self.result.len();
+        // The body may not run at all.
+        let mut entry = paths.clone();
+        let mut stable = false;
+        // Bound the repeated work of nested loops.
+        if self.loops < 3 {
+            for _ in 0..2 {
+                let out = self.pass(body, &entry, depth);
+                stable = out.iter().all(|path| entry.contains(path));
+                if stable {
+                    break;
+                }
+                merge(&mut entry, out);
+            }
+        }
+        if !stable {
+            // Later rounds can build other values, so also try what the body
+            // writes as unknown.
+            let names = written(body);
+            let mut unknown = entry.clone();
+            for path in &mut unknown {
+                path.retain(|name, _| !names.contains(name));
+            }
+            merge(&mut entry, unknown);
+            let out = self.pass(body, &entry, depth);
+            merge(&mut entry, out);
+        }
+        *paths = entry;
+        let mut index = first;
+        while index < self.result.len() {
+            if self.result[first..index].contains(&self.result[index]) {
+                self.result.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn scan(&mut self, t: &[Token], paths: &mut Vec<Variables>, depth: usize) {
+        let mut i = 0;
+        while i < t.len() {
+            let line = t[i].line;
+            if if_statement(t, i) && depth < 24 {
+                let (then, otherwise, end) = branches(t, i, depth);
+                let mut other = paths.clone();
+                self.scan(&t[then..otherwise], paths, depth + 1);
+                if otherwise < end {
+                    self.scan(&t[otherwise + 1..end], &mut other, depth + 1);
+                }
+                merge(paths, other);
+                i = end;
+                continue;
+            }
+            if word(t, i, "WHILE") && depth < 24 {
+                let body = next_start(t, i + 1);
+                let end = statement_end(t, body, depth);
+                self.repeat(&t[body..end], paths, depth);
+                i = end;
+                continue;
+            }
+            if word(t, i, "BREAK") || word(t, i, "CONTINUE") {
+                merge(&mut self.exits, paths.clone());
+            }
+            if (word(t, i, "DECLARE") || word(t, i, "SET")) && variable(t, i + 1).is_some() {
+                let declaration = word(t, i, "DECLARE");
+                let mut end = i + 1;
+                for env in paths.iter_mut() {
+                    end = assign(t, i + 1, declaration, line, env);
+                }
+                i = end;
+                continue;
+            }
+            if (word(t, i, "SELECT") || word(t, i, "RECEIVE"))
+                && let Some(first) = first_variable(t, i)
+            {
+                // An assignment with no matching rows retains its old value.
+                let before = paths.clone();
+                let mut end = first;
+                for env in paths.iter_mut() {
+                    end = assign(t, first, false, line, env);
+                }
+                if word(t, i, "RECEIVE") || word(t, end, "FROM") || word(t, end, "WHERE") {
+                    merge(paths, before);
+                }
+                i = end;
+                continue;
+            }
+            if word(t, i, "UPDATE") && !(i > 0 && word(t, i - 1, "FOR")) {
+                let set = next_start(t, i + 1);
+                if word(t, set, "SET") {
+                    let before = paths.clone();
+                    let mut end = set + 1;
+                    for env in paths.iter_mut() {
+                        end = assign(t, set + 1, false, line, env);
+                    }
+                    merge(paths, before);
+                    i = end;
+                    continue;
+                }
+            }
+            if word(t, i, "FETCH") && starts_statement(t, i) {
+                let mut into = next_boundary(t, i + 1, &["INTO"]);
+                if word(t, into, "INTO") {
+                    // A failed fetch leaves the variables as they were.
+                    let before = paths.clone();
+                    into += 1;
+                    while let Some(name) = variable(t, into) {
+                        for env in paths.iter_mut() {
+                            env.insert(name.clone(), Text::unknown(line));
+                        }
+                        into += 1 + usize::from(punctuation(t, into + 1, ','));
+                    }
+                    merge(paths, before);
+                    i = into;
+                    continue;
+                }
+            }
+            let executes = execute(t, i);
+            if executes {
+                let first = self.result.len();
+                for env in paths.iter() {
+                    let mut references = Vec::new();
+                    run(t, i, env, &mut references, self.read);
+                    for reference in references {
+                        if !self.result[first..].contains(&reference) {
+                            self.result.push(reference)
+                        }
                     }
                 }
             }
-            if punctuation(t, i + 2, '=')
-                && let Some(name) = variable(t, i + 1)
-            {
+            // A return status overwrites its variable, whoever runs the call.
+            let status =
+                (executes || matches!(t[i].kind, Kind::Boundary)) && punctuation(t, i + 2, '=');
+            let written = if status {
+                variable(t, i + 1)
+            } else if !executes && (word(t, i + 1, "OUTPUT") || word(t, i + 1, "OUT")) {
+                // A callee can overwrite a caller's batch variable.
+                variable(t, i)
+            } else {
+                None
+            };
+            if let Some(name) = written {
                 for env in paths.iter_mut() {
                     env.remove(&name);
                 }
             }
-        } else if (word(t, i + 1, "OUTPUT") || word(t, i + 1, "OUT"))
-            && let Some(name) = variable(t, i)
-        {
-            // A callee can overwrite a caller's batch variable.
-            for env in paths.iter_mut() {
-                env.remove(&name);
-            }
+            i += 1;
         }
-        i += 1;
     }
 }
 
@@ -424,11 +727,16 @@ pub(super) fn extract(t: &[Token]) -> Vec<Execution> {
 }
 
 pub(super) fn extract_with(t: &[Token], read: &mut BatchReader<'_>) -> Vec<Execution> {
-    let mut result = Vec::new();
+    let mut walk = Walk {
+        result: Vec::new(),
+        read,
+        exits: Vec::new(),
+        loops: 0,
+    };
     if (0..t.len()).any(|i| execute(t, i)) {
-        scan(t, &mut vec![Variables::new()], 0, &mut result, read);
+        walk.scan(t, &mut vec![Variables::new()], 0);
     }
-    result
+    walk.result
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     csharp,
-    graph::Graph,
+    graph::{Graph, method_names, receiver_type},
     project,
     scope::Scope,
     search::{Search, Span},
@@ -72,6 +72,8 @@ pub(crate) struct Changed {
     // In unchanged callers, only rebind these (receiver type, method) pairs.
     pub(crate) rebind: HashMap<(String, String), HashSet<(String, String)>>,
     classes: HashSet<String>,
+    // Method names in changed files. An unknown receiver is reported by name.
+    names: HashSet<String>,
     sql: HashSet<String>,
     projects: bool,
 }
@@ -85,6 +87,7 @@ impl Changed {
         match facts {
             Facts::Project(_) => self.projects = true,
             Facts::CSharp(types) => {
+                self.names.extend(method_names(types.values()));
                 for (name, class) in types {
                     self.classes.insert(short(name).into());
                     self.classes.extend(
@@ -122,6 +125,9 @@ impl Changed {
         let changed = |name: &str| self.classes.contains(short(name));
         self.projects
             || changed(name)
+            || class.methods.iter().flat_map(|m| &m.calls).any(|call| {
+                self.names.contains(&call.name) && receiver_type(name, class, call).is_none()
+            })
             || class
                 .bases
                 .iter()
@@ -153,6 +159,29 @@ pub(crate) struct Scan {
     pub search: Option<Search>,
     pub projects: project::Projects,
     pub sql_reader: sql::Reader,
+}
+
+// Damaged SQL can hide a link that no queried path would show.
+pub(crate) fn unread_summary(unread: &[(String, sql::Gap)]) -> String {
+    if unread.is_empty() {
+        String::new()
+    } else {
+        format!(" | unread SQL parts {}", unread.len())
+    }
+}
+
+pub(crate) fn unread_details(unread: &[(String, sql::Gap)]) -> String {
+    unread
+        .iter()
+        .map(|(path, gap)| {
+            format!(
+                "\nunread\t{}\t{}\t{}",
+                gap.reason,
+                path.replace(['\t', '\n', '\r'], " "),
+                gap.line
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn exclusion_details(excluded: &[(String, &str)]) -> String {
@@ -221,10 +250,10 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v3\0"),
+        "cs" => sum.update(b"evidence-v4\0"),
         "sql" => match sql_reader {
-            sql::Reader::Legacy => sum.update(b"dynamic-v2\0"),
-            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v1\0"),
+            sql::Reader::Legacy => sum.update(b"dynamic-v3\0"),
+            sql::Reader::TreeSitter => sum.update(b"tree-sitter-2e676993-v2\0"),
         },
         _ => {}
     }
@@ -241,6 +270,7 @@ struct ContentQueries<'db> {
     exists: rusqlite::Statement<'db>,
     insert: rusqlite::Statement<'db>,
     spans: rusqlite::Statement<'db>,
+    unread: rusqlite::Statement<'db>,
 }
 
 fn index_file(
@@ -275,6 +305,13 @@ fn index_file(
             serde_json::to_vec(&facts)?,
             serde_json::to_vec(&spans)?
         ])?;
+        if let Facts::Sql(sql) = &facts
+            && !sql.gaps.is_empty()
+        {
+            queries
+                .unread
+                .execute(params![hash, serde_json::to_vec(&sql.gaps)?])?;
+        }
         spans
     } else if searching {
         queries.spans.query_row([&hash], |row| {
@@ -351,6 +388,7 @@ pub(crate) fn refresh(
         exists: db.prepare("SELECT EXISTS(SELECT 1 FROM contents WHERE hash=?)")?,
         insert: db.prepare("INSERT INTO contents(hash,facts,spans) VALUES(?,?,?)")?,
         spans: db.prepare("SELECT spans FROM contents WHERE hash=?")?,
+        unread: db.prepare("INSERT INTO sql_unread(hash,gaps) VALUES(?,?)")?,
     };
     let mut save = db.prepare(
         "INSERT INTO files(path,hash) VALUES(?,?)
@@ -451,6 +489,10 @@ pub(crate) fn refresh(
     CREATE TABLE IF NOT EXISTS csharp_method_calls (
         hash BLOB PRIMARY KEY REFERENCES contents(hash) ON DELETE CASCADE,
         calls BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS csharp_names (
+        hash BLOB PRIMARY KEY REFERENCES contents(hash) ON DELETE CASCADE,
+        names BLOB NOT NULL
     ) WITHOUT ROWID",
     )?;
     let sql_count = previous

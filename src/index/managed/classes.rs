@@ -216,6 +216,7 @@ fn changing_one_consumer_does_not_pull_in_the_other_consumer() {
                 calls: vec![],
                 links: summarize(&types),
                 method_calls: super::methods::encode(&types).unwrap(),
+                names: Default::default(),
             },
         );
         files.push(Member {

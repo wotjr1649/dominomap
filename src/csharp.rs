@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ impl Class {
     // may be wired by a different partial class.
     fn finish_controls(&mut self) {
         self.controls.retain(|name, control| {
-            control.click.is_some()
+            !control.clicks.is_empty()
                 || self
                     .fields
                     .get(name)
@@ -60,7 +60,7 @@ impl Class {
             }
         };
         for control in self.controls.values_mut() {
-            for (_, site) in control.label.iter_mut().chain(&mut control.click) {
+            for (_, site) in control.label.iter_mut().chain(&mut control.clicks) {
                 fix(site);
             }
         }
@@ -97,9 +97,7 @@ impl Class {
             if other.label.is_some() {
                 control.label = other.label;
             }
-            if other.click.is_some() {
-                control.click = other.click;
-            }
+            control.clicks.extend(other.clicks);
         }
         for (adapter, commands) in other.commands {
             let target = self.commands.entry(adapter).or_default();
@@ -123,7 +121,10 @@ impl Class {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Control {
     pub label: Option<(String, Site)>,
-    pub click: Option<(String, Site)>,
+    // One entry per registration. An empty name is an expression not followed.
+    // Older facts stored a single `click`, which is read as none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clicks: Vec<(String, Site)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -176,6 +177,9 @@ pub(crate) struct Method {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct Effect {
+    // Written inside a lambda or local function, which may not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     pub site: Site,
     pub target: String,
     pub reason: String,
@@ -187,6 +191,9 @@ pub(crate) struct Call {
     pub context: String,
     #[serde(default)]
     pub construction: bool,
+    // Made inside a lambda or local function, which may not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     pub receiver: String,
     pub local_type: Option<String>,
     pub name: String,
@@ -256,7 +263,55 @@ fn handler<'s>(rhs: Node<'_>, source: &'s str) -> Option<&'s str> {
     Some(text(target, source).trim_start_matches("this."))
 }
 
-fn assignment(node: Node<'_>, source: &str, site: Site, class: &mut Class) {
+// The inline body of an event registration, with the name its method takes.
+fn click_lambda<'a>(node: Node<'a>, source: &str) -> Option<(String, Node<'a>)> {
+    let lhs = field(node, "left", source).trim_start_matches("this.");
+    let mut rhs = node.child_by_field_name("right")?;
+    if rhs.kind() == "object_creation_expression" {
+        let args = rhs.child_by_field_name("arguments")?;
+        rhs = child(args, "argument")?.named_child(0)?;
+    }
+    matches!(
+        rhs.kind(),
+        "lambda_expression" | "anonymous_method_expression"
+    )
+    .then(|| {
+        let line = node.start_position().row + 1;
+        (format!("{lhs} lambda at line {line}"), rhs)
+    })
+}
+
+fn body_of(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("body")
+        .or_else(|| child(node, "block"))
+}
+
+fn local_functions(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+    if node.kind() == "local_function_statement" {
+        names.insert(field(node, "name", source).into());
+    }
+    for part in children(node) {
+        local_functions(part, source, names);
+    }
+}
+
+// `Load<Order>` calls the method named `Load`.
+fn simple_name<'s>(node: Node<'_>, source: &'s str) -> &'s str {
+    if node.kind() == "generic_name" {
+        child(node, "identifier").map_or("", |name| text(name, source))
+    } else {
+        text(node, source)
+    }
+}
+
+fn conditional_access(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() != "conditional_access_expression" {
+        node = node.parent()?;
+    }
+    Some(node)
+}
+
+fn assignment(node: Node<'_>, source: &str, site: Site, nested: bool, class: &mut Class) {
     let lhs = field(node, "left", source).trim_start_matches("this.");
     let Some((receiver, property)) = lhs.rsplit_once('.') else {
         return;
@@ -276,9 +331,15 @@ fn assignment(node: Node<'_>, source: &str, site: Site, class: &mut Class) {
     };
 
     if matches!(property, "Click" | "ItemClick") && field(node, "operator", source) == "+=" {
+        let name = match click_lambda(node, source) {
+            Some((name, _)) => name,
+            None => handler(rhs, source).unwrap_or_default().into(),
+        };
         let control = class.controls.entry(receiver.into()).or_default();
-        control.click = handler(rhs, source).map(|name| (name.into(), site));
+        control.clicks.push((name, site));
     } else if matches!(property, "Text" | "Caption")
+        // A lambda can change a caption later. The declared one names the button.
+        && !nested
         && let Some(label) = literal()
     {
         let control = class.controls.entry(receiver.into()).or_default();
@@ -325,6 +386,7 @@ struct Flow {
     forwards: bool,
 }
 
+#[derive(Clone)]
 struct Local {
     ty: Option<String>,
     flow: Flow,
@@ -337,6 +399,11 @@ struct Body<'s, 'c> {
     locals: BTreeMap<String, Local>,
     calls: Vec<Call>,
     effects: Vec<Effect>,
+    local_functions: BTreeSet<String>,
+    // Inside any lambda or local function.
+    nested: bool,
+    // Inside one that is not known to run.
+    deferred: bool,
 }
 
 fn argument_value(arg: Node<'_>) -> Option<Node<'_>> {
@@ -368,12 +435,16 @@ impl Body<'_, '_> {
     fn context(&self, node: Node<'_>, description: String) -> String {
         let order = self.calls.len() + self.effects.len() + 1;
         let mut parts = vec![format!("#{order:03} {description}")];
+        if self.deferred {
+            parts.push("inside a lambda or local function".into());
+        }
         parts.extend(guards::conditions(node, self.source));
         parts.join(" | ")
     }
 
     fn effect(&mut self, node: Node<'_>, target: String, description: String) {
         self.effects.push(Effect {
+            deferred: self.deferred,
             site: Site::new(self.file, node.start_position().row + 1),
             target,
             reason: self.context(node, description),
@@ -499,6 +570,73 @@ impl Body<'_, '_> {
         }
     }
 
+    fn parameters(&mut self, node: Node<'_>) {
+        let Some(list) = node.child_by_field_name("parameters") else {
+            return;
+        };
+        let named: Vec<_> = if list.kind() == "implicit_parameter" {
+            vec![(text(list, self.source), "")]
+        } else {
+            children(list)
+                .filter(|p| p.kind() == "parameter")
+                .map(|p| (field(p, "name", self.source), field(p, "type", self.source)))
+                .collect()
+        };
+        for (name, ty) in named {
+            let local = Local {
+                ty: Some(ty.into()),
+                flow: Flow::default(),
+            };
+            self.locals.insert(name.into(), local);
+        }
+    }
+
+    // Follow a body that runs later, if at all, without keeping its row states.
+    fn later(&mut self, node: Node<'_>) {
+        self.forget_all();
+        let locals = self.locals.clone();
+        let outer = (self.nested, self.deferred);
+        (self.nested, self.deferred) = (true, true);
+        self.parameters(node);
+        if let Some(body) = body_of(node) {
+            self.visit(body);
+        }
+        (self.nested, self.deferred) = outer;
+        self.locals = locals;
+    }
+
+    // An inline handler is a method of its own, reached only through its button.
+    fn lambda_handler(&mut self, name: String, lambda: Node<'_>) {
+        let mut walk = Body {
+            file: self.file,
+            source: self.source,
+            class: &mut *self.class,
+            locals: self.locals.clone(),
+            calls: Vec::new(),
+            effects: Vec::new(),
+            local_functions: self.local_functions.clone(),
+            nested: true,
+            deferred: false,
+        };
+        walk.forget_all();
+        walk.parameters(lambda);
+        if let Some(body) = body_of(lambda) {
+            walk.visit(body);
+        }
+        let method = Method {
+            name,
+            site: Site::new(walk.file, lambda.start_position().row + 1),
+            params: Vec::new(),
+            param_names: Vec::new(),
+            inheritable: false,
+            constructor: false,
+            effects: walk.effects,
+            operation: false,
+            calls: walk.calls,
+        };
+        self.class.methods.push(method);
+    }
+
     fn invocation(&mut self, node: Node<'_>, site: Site) {
         let src = self.source;
         let construction = node.kind() == "object_creation_expression";
@@ -511,6 +649,8 @@ impl Body<'_, '_> {
         };
         let args: Vec<_> = children(args).filter(|a| a.kind() == "argument").collect();
         let first = args.first().copied().and_then(argument_value);
+        let mut target = None;
+        let mut written = node;
         let (receiver, local_type, name) = match f.kind() {
             _ if construction => {
                 if !matches!(f.kind(), "identifier" | "qualified_name") {
@@ -519,10 +659,20 @@ impl Body<'_, '_> {
                 let ty = text(f, src);
                 (ty, Some(ty.to_owned()), ty.rsplit('.').next().unwrap())
             }
-            "member_access_expression" => {
-                let Some(value) = f.child_by_field_name("expression") else {
+            "member_access_expression" | "member_binding_expression" => {
+                // `a?.B()` keeps its receiver on the enclosing access.
+                let value = if f.kind() == "member_binding_expression" {
+                    conditional_access(f).and_then(|access| {
+                        written = access;
+                        access.child_by_field_name("condition")
+                    })
+                } else {
+                    f.child_by_field_name("expression")
+                };
+                let (Some(value), Some(called)) = (value, f.child_by_field_name("name")) else {
                     return;
                 };
+                target = Some(value);
                 let receiver = text(value, src);
                 let bare = receiver.strip_prefix("this.").unwrap_or(receiver);
                 let ty = if receiver == bare && value.kind() == "identifier" {
@@ -534,9 +684,17 @@ impl Body<'_, '_> {
                 } else {
                     None
                 };
-                (bare, ty, field(f, "name", src))
+                (bare, ty, simple_name(called, src))
             }
-            "identifier" if !self.locals.contains_key(text(f, src)) => ("this", None, text(f, src)),
+            "identifier" | "generic_name" if !self.locals.contains_key(simple_name(f, src)) => {
+                let name = simple_name(f, src);
+                if self.local_functions.contains(name) {
+                    // Its body is followed where it is declared.
+                    self.forget_all();
+                    return;
+                }
+                ("this", None, name)
+            }
             _ => return,
         };
         if name == "Add"
@@ -578,17 +736,17 @@ impl Body<'_, '_> {
                     .or_else(|| first.and_then(|a| self.filtered_rows(a).map(|(_, s)| s)))
             })
             .flatten();
-        let mut expression = describe(node, src);
-        if let Some(target) = result_target(node, src) {
-            expression.push_str(&format!(" -> {target}"));
+        let mut expression = describe(written, src);
+        if let Some(result) = result_target(written, src) {
+            expression.push_str(&format!(" -> {result}"));
         }
-        let receiver_label = f
-            .child_by_field_name("expression")
+        let receiver_label = target
             .map(|value| describe(value, src).trim_start_matches("this.").to_owned())
             .unwrap_or_else(|| receiver.to_owned());
         self.calls.push(Call {
             context: self.context(node, expression),
             construction,
+            deferred: self.deferred,
             receiver: receiver_label,
             local_type,
             name: name.into(),
@@ -642,10 +800,7 @@ impl Body<'_, '_> {
                 return;
             }
         }
-        if let Some(root) = f
-            .child_by_field_name("expression")
-            .and_then(|v| receiver_name(v, src))
-        {
+        if let Some(root) = target.and_then(|v| receiver_name(v, src)) {
             self.forget(root);
         }
         for arg in args {
@@ -704,7 +859,7 @@ impl Body<'_, '_> {
                 return;
             }
             "assignment_expression" => {
-                assignment(node, src, site(), self.class);
+                assignment(node, src, site(), self.nested, self.class);
                 if let (Some(lhs), Some(rhs)) = (
                     node.child_by_field_name("left"),
                     node.child_by_field_name("right"),
@@ -712,6 +867,9 @@ impl Body<'_, '_> {
                     if field(node, "operator", src) == "+="
                         && matches!(field(lhs, "name", src), "Click" | "ItemClick")
                     {
+                        if let Some((name, lambda)) = click_lambda(node, src) {
+                            self.lambda_handler(name, lambda);
+                        }
                         return;
                     }
                     let flow = self.new_flow(rhs);
@@ -799,7 +957,7 @@ impl Body<'_, '_> {
             "return_statement" => {
                 if let Some(value) = children(node).find(|n| !n.is_extra()) {
                     self.visit(value);
-                    if value.kind() != "invocation_expression" {
+                    if !self.deferred && value.kind() != "invocation_expression" {
                         self.effect(
                             node,
                             "return".into(),
@@ -816,8 +974,8 @@ impl Body<'_, '_> {
                 self.invocation(node, site());
                 return;
             }
-            "lambda_expression" | "local_function_statement" => {
-                self.forget_all();
+            "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
+                self.later(node);
                 return;
             }
             _ => {}
@@ -884,8 +1042,12 @@ fn read_class(node: Node<'_>, file: &str, source: &str, class: &mut Class) {
             locals,
             calls: Vec::new(),
             effects: Vec::new(),
+            local_functions: BTreeSet::new(),
+            nested: false,
+            deferred: false,
         };
         if let Some(body) = member.child_by_field_name("body") {
+            local_functions(body, source, &mut walk.local_functions);
             walk.visit(body);
         }
         let method = member.kind() == "method_declaration";

@@ -69,6 +69,9 @@ pub(crate) fn command_name(name: &str) -> String {
 pub(crate) struct SqlFacts {
     pub tables: Vec<(String, usize)>,
     pub procedures: Vec<Procedure>,
+    // Parts of the file that could not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<Gap>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -120,6 +123,8 @@ enum Kind {
     Literal(String),
     Dot,
     Punctuation(char),
+    // An execution that the syntax reader has already resolved or rejected.
+    Boundary,
     Other,
 }
 

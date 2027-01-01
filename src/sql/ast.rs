@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use anyhow::{Context, Result};
 use tree_check::{DynamicSql, DynamicSqlKind};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Point, Tree};
 
 use super::{
     Execution, Gap, Kind, Procedure, Span, SqlFacts, dynamic, header_comments, relations, tokenize,
@@ -47,15 +47,82 @@ fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 pub(super) fn extract(source: &str) -> Result<(SqlFacts, Vec<Span>)> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_mssql::LANGUAGE.into())?;
-    let tree = parser
+    let whole = parser
         .parse(source, None)
         .context("T-SQL parser returned no tree")?;
+    // Recovery can run past GO and swallow the next batch, so read the batches
+    // of a damaged file one at a time.
+    let trees = if whole.root_node().has_error() {
+        batches(&mut parser, source)?
+    } else {
+        vec![whole]
+    };
+    // The same parser reads dynamic batches from their beginning.
+    parser.set_included_ranges(&[])?;
     let mut facts = SqlFacts::default();
     let mut spans = Vec::new();
     if source.contains("--") || source.contains("/*") {
         tokenize(source, Some(&mut spans));
     }
-    let payloads = tree_check::dynamic_sql(&tree, source.as_bytes());
+    for tree in &trees {
+        declarations(&mut parser, source, tree, &mut facts, &mut spans);
+    }
+    Ok((facts, spans))
+}
+
+// Parse each GO batch alone. Positions stay relative to the whole file.
+fn batches(parser: &mut Parser, source: &str) -> Result<Vec<Tree>> {
+    let tokens = super::tokens(source);
+    let mut ends = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if super::batch_separator(&tokens, i) {
+            let start = source[..token.offset].rfind('\n').map_or(0, |at| at + 1);
+            let next = source[token.offset..]
+                .find('\n')
+                .map_or(source.len(), |at| token.offset + at + 1);
+            ends.push((start, next));
+        }
+    }
+    ends.push((source.len(), source.len()));
+    let lines: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let point = |byte: usize| {
+        let row = lines.partition_point(|&line| line <= byte) - 1;
+        Point::new(row, byte - lines[row])
+    };
+    let mut trees = Vec::new();
+    let mut start = 0;
+    for (end, next) in ends {
+        if !source[start..end].trim().is_empty() {
+            parser.set_included_ranges(&[tree_sitter::Range {
+                start_byte: start,
+                end_byte: end,
+                start_point: point(start),
+                end_point: point(end),
+            }])?;
+            trees.push(
+                parser
+                    .parse(source, None)
+                    .context("T-SQL parser returned no tree")?,
+            );
+        }
+        start = next;
+    }
+    Ok(trees)
+}
+
+fn declarations(
+    parser: &mut Parser,
+    source: &str,
+    tree: &Tree,
+    facts: &mut SqlFacts,
+    spans: &mut [Span],
+) {
+    let mut damaged = Vec::new();
+    errors(tree.root_node(), &mut damaged);
+    let payloads = tree_check::dynamic_sql(tree, source.as_bytes());
+    let first = facts.procedures.len();
     for batch in children(tree.root_node()).filter(|n| n.kind() == "batch") {
         for declaration in children(batch).flat_map(children) {
             if !matches!(
@@ -72,9 +139,8 @@ pub(super) fn extract(source: &str) -> Result<(SqlFacts, Vec<Span>)> {
             };
             let line = declaration.start_position().row + 1;
             if declaration.kind() == "create_table" {
-                if !declaration.has_error() {
-                    facts.tables.push((name, line));
-                }
+                // A damaged column list still names the table.
+                facts.tables.push((name, line));
                 continue;
             }
             let mut proc = Procedure {
@@ -83,13 +149,8 @@ pub(super) fn extract(source: &str) -> Result<(SqlFacts, Vec<Span>)> {
                 ..Procedure::default()
             };
             if let Some(body) = declaration.child_by_field_name("body") {
-                header_comments(
-                    source,
-                    &mut spans,
-                    declaration.start_byte(),
-                    body.start_byte(),
-                );
-                analyze(&mut parser, source, body, &payloads, 0, &mut proc);
+                header_comments(source, spans, declaration.start_byte(), body.start_byte());
+                analyze(parser, source, body, &payloads, 0, &mut proc);
             } else {
                 proc.gaps.push(Gap {
                     line,
@@ -99,7 +160,47 @@ pub(super) fn extract(source: &str) -> Result<(SqlFacts, Vec<Span>)> {
             facts.procedures.push(proc);
         }
     }
-    Ok((facts, spans))
+    for node in damaged {
+        let gap = syntax_gap(source, node);
+        // A procedure body runs to the end of its batch.
+        for proc in &mut facts.procedures[first..] {
+            if gap.line >= proc.line {
+                push_gap(&mut proc.gaps, gap.clone());
+            }
+        }
+        push_gap(&mut facts.gaps, gap);
+    }
+}
+
+fn push_gap(gaps: &mut Vec<Gap>, gap: Gap) {
+    if !gaps.iter().any(|known| known.line == gap.line) {
+        gaps.push(gap);
+    }
+}
+
+fn syntax_gap(src: &str, problem: Node<'_>) -> Gap {
+    Gap {
+        line: problem.start_position().row + 1,
+        reason: format!(
+            "SQL syntax error at column {}",
+            problem.start_byte() - src[..problem.start_byte()].rfind('\n').map_or(0, |i| i + 1) + 1
+        ),
+    }
+}
+
+// The outermost unread nodes.
+fn errors<'a>(node: Node<'a>, found: &mut Vec<Node<'a>>) {
+    if node.is_error() || node.is_missing() {
+        found.push(node);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node
+        .children(&mut cursor)
+        .filter(|n| n.has_error() || n.is_missing())
+    {
+        errors(child, found);
+    }
 }
 
 #[derive(Default)]
@@ -112,19 +213,8 @@ struct Statements {
 impl Statements {
     fn error(&mut self, src: &str, node: Node<'_>, proc: &mut Procedure) {
         let problem = first_error(node).unwrap_or(node);
-        let line = problem.start_position().row + 1;
         self.invalid.push(node.byte_range());
-        if !proc.gaps.iter().any(|gap| gap.line == line) {
-            proc.gaps.push(Gap {
-                line,
-                reason: format!(
-                    "SQL syntax error at column {}",
-                    problem.start_byte()
-                        - src[..problem.start_byte()].rfind('\n').map_or(0, |i| i + 1)
-                        + 1
-                ),
-            });
-        }
+        push_gap(&mut proc.gaps, syntax_gap(src, problem));
     }
 
     fn visit(&mut self, src: &str, node: Node<'_>, proc: &mut Procedure) {
@@ -242,7 +332,7 @@ fn analyze(
         if matches!(&token.kind, Kind::Word(name) if name.eq_ignore_ascii_case("exec") || name.eq_ignore_ascii_case("execute"))
             && !statements.batches.contains_key(&token.offset)
         {
-            token.kind = Kind::Other;
+            token.kind = Kind::Boundary;
         }
         if statements
             .invalid
@@ -308,6 +398,11 @@ fn analyze(
             depth + 1,
             &mut nested,
         );
+        if nested.gaps.is_empty()
+            && let Some(problem) = first_error(tree.root_node())
+        {
+            nested.gaps.push(syntax_gap(batch, problem));
+        }
         // Unescaping doubled quotes does not add or remove line breaks.
         let literal_line = payload
             .and_then(|p| p.offsets.first())
@@ -355,5 +450,14 @@ fn analyze(
         }
     });
     proc.executions.extend(runs);
-    proc.gaps.extend(gaps);
+    // Each state that reaches an execution reads the batch again.
+    for gap in gaps {
+        if !proc
+            .gaps
+            .iter()
+            .any(|known| known.line == gap.line && known.reason == gap.reason)
+        {
+            proc.gaps.push(gap);
+        }
+    }
 }

@@ -10,7 +10,7 @@ use crate::{
     index::{self, Scan, Update},
     scope::Scope,
     search::{Hit, Search, compact},
-    sql::Reader,
+    sql::{Gap, Reader},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -33,6 +33,23 @@ pub(crate) enum Rows {
 pub(crate) struct Answer {
     pub rows: Rows,
     pub excluded: Vec<(String, &'static str)>,
+    pub unread: Vec<(String, Gap)>,
+}
+
+// Parts of the current SQL files that could not be read.
+fn unread(db: &Connection) -> Result<Vec<(String, Gap)>> {
+    let mut query = db.prepare(
+        "SELECT f.path,u.gaps FROM sql_unread u JOIN files f ON f.hash=u.hash ORDER BY f.path",
+    )?;
+    let mut rows = query.query([])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let mut gaps: Vec<Gap> = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
+        gaps.sort_by_key(|gap| gap.line);
+        found.extend(gaps.into_iter().map(|gap| (path.clone(), gap)));
+    }
+    Ok(found)
 }
 
 pub(crate) struct Step {
@@ -73,6 +90,13 @@ fn prepare(db: &Connection, new: bool, root: &str) -> Result<bool> {
     } else {
         check_owner(db)?;
     }
+    // Older indexes gain the table before their SQL files are read again.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sql_unread (
+             hash BLOB PRIMARY KEY REFERENCES contents(hash) ON DELETE CASCADE,
+             gaps BLOB NOT NULL
+         )",
+    )?;
     let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == 0 {
         db.execute_batch(
@@ -185,6 +209,7 @@ pub(crate) fn query(
             .map(|id| walk(&tx, direction, id).map(Rows::Paths))
             .transpose()?
     };
+    let unread = unread(&tx)?;
     // A valid refresh can remove the very button/table being queried. The
     // deletion must survive a missing target, but a failed first import must not.
     let Some(rows) = rows else {
@@ -192,10 +217,12 @@ pub(crate) fn query(
             tx.commit()?;
         }
         anyhow::bail!(
-            "{} not found: {term} | excluded {} | read failures 0{}",
+            "{} not found: {term} | excluded {} | read failures 0{}{}{}",
             direction.kind(),
             scan.excluded.len(),
-            index::exclusion_details(&scan.excluded)
+            index::unread_summary(&unread),
+            index::exclusion_details(&scan.excluded),
+            index::unread_details(&unread)
         );
     };
     tx.commit()?;
@@ -206,6 +233,7 @@ pub(crate) fn query(
     Ok(Answer {
         rows,
         excluded: scan.excluded,
+        unread,
     })
 }
 

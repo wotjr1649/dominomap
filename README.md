@@ -69,11 +69,11 @@ All three commands use Tree-sitter by default. Select the legacy reader explicit
 cargo run --locked -- trace "창고 재고 확인" --root tests/fixtures/dynamic --db dynamic.sqlite3 --sql-parser legacy --details
 ```
 
-Switching readers in the same database refreshes SQL facts and affected links. C# and project facts stay cached. Tree-sitter resolves statement-local aliases, common table expressions, `TOP`, `MERGE` actions and `OUTPUT INTO`. It reports damaged statements as unresolved where the parser can isolate them. The [94-case comparison](docs/sql-benchmark.md) distinguishes exact and semantic scores and lists the mismatches.
+Switching readers in the same database refreshes SQL facts and affected links. C# and project facts stay cached. Tree-sitter resolves statement-local aliases, common table expressions, `TOP`, `MERGE` actions and `OUTPUT INTO`. It reports damaged statements as unresolved where the parser can isolate them and counts each damaged line as an unread SQL part. The legacy reader has no syntax check. The [94-case comparison](docs/sql-benchmark.md) distinguishes exact and semantic scores and lists the mismatches.
 
 ## How it works
 
-The CLI follows event handlers, typed calls, WCF operations and adapter commands through procedures to SQL reads and writes. It uses project references, receiver types and arguments to narrow down same-name calls. Where several candidates remain, the report marks each link as inferred.
+The CLI follows event handlers, typed calls, WCF operations and adapter commands through procedures to SQL reads and writes. It uses project references, receiver types and arguments to narrow down same-name calls, and lists a call on an unknown receiver as unresolved when a scanned method has that name. Where several candidates remain or a call sits inside a lambda or local function, the report marks the link as inferred.
 
 The reason column shows arguments, conditions and locations. Numbers such as `#002` identify occurrences within a method. They describe code order, which can differ from runtime order. Expressions retain identifiers and simple column keys while masking ordinary string and numeric values.
 
@@ -83,8 +83,8 @@ Each query reads and hashes the full content of the source files on up to eight 
 
 - This prototype reads UTF-8 C# and T-SQL locally. It does not run the target or verify runtime data, deployment or database changes.
 - Project matching supports simple SDK projects and literal `Compile` and `ProjectReference` paths. It does not evaluate MSBuild. Row state tracking covers the first argument and the filter patterns in the examples.
-- A partial path reports the unresolved step and exits successfully. Missing or ambiguous starting points, file errors and database errors return a failure status.
-- Dynamic SQL analysis covers literal text, concatenation, local variable assignments and simple `IF/ELSE` branches. It cannot evaluate arbitrary functions, loops or remote execution.
+- A partial path reports the unresolved step and exits successfully. So does a query over damaged SQL, whose unread parts the summary counts. Missing or ambiguous starting points, file errors and database errors return a failure status.
+- Dynamic SQL analysis covers literal text, concatenation, local variable assignments, `IF/ELSE` branches and `WHILE` loops. It does not evaluate loop conditions, arbitrary functions or remote execution.
 
 Run the synthetic checks with `cargo test --locked -- --test-threads=1`. The [Windows workflow](.github/workflows/ci.yml) runs formatting, Clippy and tests on pull requests.
 

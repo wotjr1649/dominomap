@@ -15,7 +15,9 @@ dominomap will help developers follow a change across a desktop application and 
 ## Scope
 
 - Start with C#, T-SQL, WinForms and DevExpress WinForms v20.2 or later.
-- Follow buttons and menus through handlers, service calls and stored procedures to tables.
+- Follow buttons and menus through handlers, service calls and stored procedures to tables. Keep every handler registered for a click, including an inline lambda.
+- Follow calls inside lambdas and local functions as inferred links because the source does not show that they run.
+- If a receiver's type is unknown and a scanned method has the called name, record an unresolved step with the receiver and location. Leave out a call that matches no scanned method.
 - Keep each call site's arguments, branch conditions and early exits separate. Follow constructor arguments and the caller's return checks. Opening a dialog does not imply a click inside it.
 - Distinguish notification calls from state writes. Record the receiver and the source location without assuming delivery.
 - Follow procedure calls and identify the fixed parts of batches passed to `EXEC` or `sp_executesql`. Keep known and unknown targets from the same statement separate.
@@ -35,7 +37,7 @@ Without project files, treat C# files as one source-only project. When project f
 
 For edits and deletions limited to C# and project inputs, [select affected classes](../class-refresh.md) inside the old and new connected project groups. Identify classes by project and qualified type name. Refresh declarations that share a file or form one partial class together. Reconnect affected callers and use other required method declarations as read-only destinations. Reuse stored SQL declarations.
 
-Cache constructor call names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed names.
+Cache constructor call names, method names, declared class names, possible receiver types, bases and method declarations by content in SQLite. Read-only dependencies supply method declarations without loading their bodies. Fill missing summaries from saved facts when needed. Compare the full graph on mixed SQL changes, added paths or a change in the global set of constructed names. Do the same when a method name appears or disappears and a call uses it on an unknown receiver, since that changes an unchanged caller.
 
 For eligible C# edits, [narrow the selected classes to methods](../method-refresh.md#method-selection). A body-only edit updates its outgoing links. A declaration change also rechecks callers of the old and new names, including unresolved calls and all overload candidates. SQLite stores possible receiver types and called names per method. Keep the class plan when declarations or evidence cannot be separated safely.
 
@@ -47,7 +49,9 @@ All three commands share one local index. Ignore whitespace and ASCII letter cas
 
 `trace` requires a complete button label. `impact` accepts a complete table name with or without its schema. An ambiguous start requires a more specific name or `--at FILE:LINE` using the source-relative path and one-based line. A shared button can also be addressed as `"[App.csproj] Save"`.
 
-Each command prints a summary. With `--details`, one tab-separated table follows. Search rows show the match, kind, basis, project, file and line. Path rows show the endpoints, confidence, reason, file and line. Exclusion details go to standard error. Read or parse failures abort the refresh and preserve the last successful index. Missing definitions appear as unresolved steps on the affected paths.
+Each command prints a summary. With `--details`, one tab-separated table follows. Search rows show the match, kind, basis, project, file and line. Path rows show the endpoints, confidence, reason, file and line. Exclusion details go to standard error. A file that cannot be read or decoded, or a C# or project file that cannot be parsed, aborts the refresh and preserves the last successful index. Missing definitions appear as unresolved steps on the affected paths.
+
+A damaged SQL file does not abort the refresh. What could be read stays in the index, and the summary line of all three commands counts the rest as `unread SQL parts N`. With `--details`, standard error lists each part with its reason, file and line. The count covers every SQL file under the source root because a lost statement can belong to any path.
 
 ## Local lists
 
@@ -60,9 +64,11 @@ Both lists use UTF-8. Pass the same exclusion file to all three commands for a c
 
 Tree-sitter is the default SQL reader. Use `--sql-parser legacy` to select the legacy reader for comparison. Both readers use the same fact format and graph. The Tree-sitter grammar and checker come from the same v2.10.0 revision. The Tree-sitter reader uses `tree_check::dynamic_sql` to map literal batches and shares variable-flow analysis with the legacy reader. CI and the diagnostic example also call `tree_check::inspect`. A damaged statement does not trigger automatic reanalysis with the other reader. See the [SQL reader design](../sql-analysis.md).
 
+When a file has a syntax error, the Tree-sitter reader reads it again one `GO` batch at a time so the damage stays in its batch. Each damaged line is one unread part. A procedure that starts on or before that line in the same batch also shows it as an unresolved step, and a damaged `CREATE TABLE` still declares its table. The legacy reader has no syntax check and reports no unread parts.
+
 Use the execution line for a reconstructed dependency and list the lines that supplied the text. A unique direct reference is confirmed. Names assembled from literals or variables remain inferred. If an input supplies any part of an object name, report the gap without connecting the known prefix to a table.
 
-Keep the variable assignments of each branch together. The prototype limits expansion to 8 MiB per expression, tracks up to 32 alternative variable states and handles nesting up to 24 levels. Beyond the state limit, keep only values shared by all paths.
+Keep the variable assignments of each branch together. A `WHILE` body may run any number of times, including none. A `SELECT` from rows, `UPDATE ... SET` or `FETCH ... INTO` may leave a variable unchanged, so keep its earlier value as one possibility. An assignment that cannot be read makes the variable unknown on that path. The prototype limits expansion to 8 MiB per expression, tracks up to 32 alternative variable states and handles nesting up to 24 levels. Beyond the state limit, keep only values shared by all paths.
 
 ## Out of scope
 
@@ -73,5 +79,5 @@ Keep the variable assignments of each branch together. The prototype limits expa
 
 - Analyze source locally without building or running the target or sending its contents elsewhere.
 - Classify each link as confirmed, inferred or unresolved. Give a reason and a source location.
-- Summarize exclusions, failed reads and missing definitions. A missing caller cannot prove that code is unused.
+- Summarize exclusions, failed reads, unread SQL parts and missing definitions. A missing caller cannot prove that code is unused.
 - Keep deployment evidence separate from source evidence.

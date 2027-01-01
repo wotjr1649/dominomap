@@ -95,6 +95,15 @@ struct Definition<'a> {
 type Methods<'a> = HashMap<&'a str, Vec<Definition<'a>>>;
 pub(crate) type Classes = BTreeMap<(String, String), Class>;
 
+// Every declared method name. It decides which unknown receivers are reported.
+pub(crate) fn method_names<'a>(types: impl Iterator<Item = &'a Class>) -> HashSet<String> {
+    types
+        .flat_map(|c| &c.methods)
+        .filter(|m| !m.constructor)
+        .map(|m| m.name.clone())
+        .collect()
+}
+
 pub(crate) fn constructions<'a>(types: impl Iterator<Item = &'a Class>) -> HashSet<String> {
     types
         .flat_map(|c| &c.methods)
@@ -312,6 +321,7 @@ impl Graph {
             changed,
             &sql_targets,
             &constructions(types.values()),
+            &method_names(types.values()),
         );
         graph
     }
@@ -323,6 +333,7 @@ impl Graph {
         changed: &Changed,
         sql_targets: &SqlTargets,
         constructed: &HashSet<String>,
+        scanned: &HashSet<String>,
     ) {
         let graph = self;
         let mut methods = Methods::new();
@@ -398,31 +409,38 @@ impl Graph {
             }
             let dirty = changed.affects(owner, class);
             for control in class.controls.values() {
-                let (Some((label, site)), Some((handler, event))) =
-                    (&control.label, &control.click)
-                else {
+                let Some((label, site)) = &control.label else {
                     continue;
                 };
+                if control.clicks.is_empty() {
+                    continue;
+                }
                 let button = graph.node("button", display(project, label), site.clone(), dirty);
                 if !dirty {
                     continue;
                 }
-                let targets: Vec<_> = candidates(&methods, handler)
-                    .iter()
-                    .filter(|d| d.project == project && d.owner == owner)
-                    .collect();
-                if targets.is_empty() {
-                    graph.stop(button, event, &format!("Missing event handler {handler}"))
-                }
-                for d in &targets {
-                    graph.link(
-                        button,
-                        d.id,
-                        event,
-                        "Click event registration",
-                        Flow::Reset,
-                        targets.len() > 1,
-                    );
+                for (handler, event) in &control.clicks {
+                    if handler.is_empty() {
+                        graph.stop(button, event, "Event handler expression is not followed");
+                        continue;
+                    }
+                    let targets: Vec<_> = candidates(&methods, handler)
+                        .iter()
+                        .filter(|d| d.project == project && d.owner == owner)
+                        .collect();
+                    if targets.is_empty() {
+                        graph.stop(button, event, &format!("Missing event handler {handler}"))
+                    }
+                    for d in &targets {
+                        graph.link(
+                            button,
+                            d.id,
+                            event,
+                            "Click event registration",
+                            Flow::Reset,
+                            targets.len() > 1,
+                        );
+                    }
                 }
             }
             let mut commands = HashMap::new();
@@ -479,7 +497,14 @@ impl Graph {
                         dirty,
                     );
                     if dirty {
-                        graph.link(d.id, id, &effect.site, &effect.reason, Flow::Reset, false);
+                        graph.link(
+                            d.id,
+                            id,
+                            &effect.site,
+                            &effect.reason,
+                            Flow::Reset,
+                            effect.deferred,
+                        );
                     }
                 }
                 if class.contract && m.operation {
@@ -511,6 +536,15 @@ impl Graph {
                         .or_else(|| class.fields.get(&call.receiver));
                     if ty.is_some_and(|t| t.rsplit('.').next() == Some("SqlDataAdapter")) {
                         graph.dispatch(d, call, &commands);
+                    } else if receiver_type(owner, class, call).is_none() {
+                        // Calls that no scanned method answers to would only add noise.
+                        if !call.construction && scanned.contains(&call.name) {
+                            let reason = format!(
+                                "Receiver type unknown for {}.{}",
+                                call.receiver, call.name
+                            );
+                            graph.stop(d.id, &call.site, &reason);
+                        }
                     } else {
                         graph.call(
                             d,
@@ -527,6 +561,9 @@ impl Graph {
                     }
                     for edge in &mut graph.edges[start..] {
                         edge.reason = format!("{} | {}", call.context, edge.reason);
+                        if call.deferred && edge.confidence == "confirmed" {
+                            edge.confidence = "inferred";
+                        }
                     }
                 }
             }
