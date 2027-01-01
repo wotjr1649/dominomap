@@ -33,6 +33,8 @@ Every query reads and hashes the full content of each eligible file. File size, 
 
 Scan `.cs`, `.csproj` and `.sql` under the source root. Use literal `Compile Include` paths for project membership. SDK projects and projects without an explicit file list also include files under the nearest project directory. Shared files keep one context per project. Merge partial classes within that context. A button and its click handler can be in another part than its caption. A caption set in a file that declares or wires the button wins over one from another file. Among equals, the file that sorts last by path wins.
 
+The index stores button captions in the local database as plain text. In a partial class it also stores the captions of controls that the file does not declare, since only the merged class shows whether they are buttons. It does not store the caption of a control that the file declares with a type other than a button and does not wire to a click. Such a control wired only in another file loses its caption, menu items included.
+
 A project file must be well-formed enough to trust: one root, matching and closed tags, quoted attributes and closed comments, CDATA sections and processing instructions. The check does not validate entity references.
 
 Use direct `ProjectReference` paths to resolve cross-project calls. The [project tests](../../tests/projects.rs) show how adding a second reference can turn a single match into two inferred candidates. The scanner does not evaluate solution files, MSBuild imports, conditions, variables or wildcards.

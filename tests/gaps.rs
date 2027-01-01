@@ -1,6 +1,7 @@
 //! Links that cannot be followed must stay visible. Every source here is invented.
 use std::{fs, path::Path, process::Command};
 
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 fn run(root: &Path, db: &Path, args: &[&str]) -> (bool, String, String) {
@@ -590,6 +591,112 @@ fn a_label_and_its_handler_can_be_in_different_parts() {
     fs::remove_file(root.join("Panel.z.cs")).unwrap();
     refreshed(root, &["trace", "Go again"]);
     assert!(missing("Zed 2"));
+}
+
+#[test]
+fn editing_a_derived_class_keeps_its_parents_base_link() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Case.sql", KEEP);
+    write(
+        root,
+        "Panel.cs",
+        r#"partial class Panel {
+            void Init() { this.btn.Text = "Make"; this.btn.Click += Go; }
+            void Go() { var leaf = new Leaf(); }
+        }"#,
+    );
+    write(
+        root,
+        "Writer.cs",
+        r#"class Writer {
+            private SqlDataAdapter data;
+            public void Save() {
+                this.data.InsertCommand.CommandType = CommandType.StoredProcedure;
+                this.data.InsertCommand.CommandText = "dbo.Keep";
+                data.Update(rows);
+            }
+        }"#,
+    );
+    write(
+        root,
+        "Root.cs",
+        "class Root { protected Writer writer; public Root(int n) { writer.Save(); } }",
+    );
+    // The base is named in another part than the initializer.
+    write(root, "Middle.Base.cs", "partial class Middle : Root {}");
+    let leaf = |body: &str| format!("class Leaf : Middle {{ public Leaf() : base() {{}} {body} }}");
+    for middle in [
+        "public Middle() : base(1) {}",
+        "public Middle() : this(2) {} public Middle(int n) : base(n) {}",
+    ] {
+        write(
+            root,
+            "Middle.cs",
+            &format!("partial class Middle {{ {middle} }}"),
+        );
+        let linked = |out: &str| {
+            out.contains("\tRoot.Root\tconfirmed")
+                && out.contains("dbo.Shelf")
+                && !out.contains("No matching base definition")
+        };
+        let out = edited(root, "Leaf.cs", &leaf(""), &["trace", "Make"]);
+        assert!(linked(&out), "{middle}: {out}");
+        // Only the derived class changes. Its parent is read again, the
+        // grandparent only for its declarations.
+        for body in ["void Idle() {}", "void Idle() { Log(); }", ""] {
+            let out = edited(root, "Leaf.cs", &leaf(body), &["trace", "Make"]);
+            assert!(linked(&out), "{middle} {body}: {out}");
+        }
+    }
+}
+
+#[test]
+fn a_partial_class_does_not_store_the_text_of_its_declared_non_buttons() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Panel.Designer.cs",
+        r#"partial class Panel {
+            private Button save; private TextBox password; private System.Windows.Forms.Label help;
+            private Button? later;
+            void InitializeComponent() {
+                this.later.Text = "Later";
+                this.password.Text = "unlisted-initial";
+                this.help.Text = "unlisted-help";
+                this.save.Click += OnSave;
+            }
+        }"#,
+    );
+    write(
+        root,
+        "Panel.cs",
+        r#"partial class Panel {
+            void OnSave(object s, EventArgs e) { this.password.Focus(); }
+            void Localize() { this.save.Text = "Go now"; this.other.Text = "Kept"; }
+            void Wire() { this.help.Click += OnSave; this.later.Click += OnSave; }
+        }"#,
+    );
+    let (out, _) = ok(root, &["trace", "Go now"]);
+    assert!(out.contains("Go now\tPanel.OnSave\tconfirmed"), "{out}");
+    // A nullable button is still a button.
+    let (out, _) = ok(root, &["trace", "Later"]);
+    assert!(out.contains("Later\tPanel.OnSave\tconfirmed"), "{out}");
+    let db = root.join("dominomap.sqlite3");
+    let stored: String = Connection::open(&db)
+        .unwrap()
+        .prepare("SELECT facts FROM contents")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|facts| String::from_utf8(facts.unwrap()).unwrap())
+        .collect();
+    assert!(!stored.contains("unlisted-"), "{stored}");
+    // The documented limit: this label is declared in one file and wired in another.
+    assert!(!run(root, &db, &["trace", "unlisted-help"]).0);
+    // Text on a control that this file does not declare waits for the merge.
+    assert!(stored.contains("Kept"), "{stored}");
 }
 
 #[test]

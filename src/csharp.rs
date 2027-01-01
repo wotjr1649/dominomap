@@ -47,6 +47,8 @@ fn declared(name: &str, control: &Control, fields: &BTreeMap<String, String>) ->
     !control.clicks.is_empty()
         || fields
             .get(name)
+            // `Button?` is still a button.
+            .map(|ty| ty.trim_end_matches('?'))
             .is_some_and(|ty| ty.ends_with("Button") || ty.ends_with("ButtonItem"))
 }
 
@@ -59,6 +61,15 @@ impl Class {
         self.controls
             .retain(|name, control| declared(name, control, fields));
         self.drop_caption_writes();
+    }
+
+    // Another part can wire a control that this file does not declare, so its
+    // caption waits for the merge. A control declared here as something else
+    // than a button and not wired here goes now, so its text is never stored.
+    fn drop_declared_non_buttons(&mut self) {
+        let fields = &self.fields;
+        self.controls
+            .retain(|name, control| !fields.contains_key(name) || declared(name, control, fields));
     }
 
     // Setting a button's caption is not reported as a written value.
@@ -1230,10 +1241,15 @@ pub(crate) fn extract(file: &str, source: &str, types: &mut Types) -> Result<Vec
         .ok_or_else(|| anyhow::anyhow!("Cannot parse {file}"))?;
     ensure!(!tree.root_node().has_error(), "C# syntax error in {file}");
     declarations(tree.root_node(), "", file, source, types);
-    // A class that is not partial is complete here, so its other text is not
-    // stored. A partial class is filtered after its parts are merged.
-    for class in types.values_mut().filter(|class| !class.partial) {
-        class.finish_controls();
+    // A class that is not partial is complete here, so only the text of its
+    // buttons is stored. A partial class is filtered again after its parts are
+    // merged.
+    for class in types.values_mut() {
+        if class.partial {
+            class.drop_declared_non_buttons();
+        } else {
+            class.finish_controls();
+        }
     }
     Ok(search::spans(tree.root_node(), source))
 }

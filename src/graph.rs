@@ -308,6 +308,12 @@ fn matching<'a>(
     options
 }
 
+// `base(...)` is recorded before the merged class names its base. It looks up
+// the constructors of the listed bases, not the name that was recorded.
+fn chains_to_base(call: &Call) -> bool {
+    call.construction && call.receiver == "base"
+}
+
 // Reuse only overload selection, and only within one project and refresh.
 // Conditions, row state, parameter evidence and positions belong to each site.
 #[derive(Hash, PartialEq, Eq)]
@@ -445,7 +451,13 @@ impl Graph {
                     if class.contract && method.operation {
                         requested.insert(method.name.as_str());
                     }
-                    requested.extend(method.calls.iter().map(|c| c.name.as_str()));
+                    for call in &method.calls {
+                        if chains_to_base(call) {
+                            requested.extend(class.bases.iter().map(|b| base_name(b)));
+                        } else {
+                            requested.insert(call.name.as_str());
+                        }
+                    }
                 }
             }
         }
@@ -628,7 +640,7 @@ impl Graph {
                         .local_type
                         .as_ref()
                         .or_else(|| class.fields.get(&call.receiver));
-                    if call.construction && call.receiver == "base" {
+                    if chains_to_base(call) {
                         graph.base_constructor(d, index, &methods, projects, scanned);
                     } else if ty.is_some_and(|t| t.rsplit('.').next() == Some("SqlDataAdapter")) {
                         graph.dispatch(d, call, &commands);
