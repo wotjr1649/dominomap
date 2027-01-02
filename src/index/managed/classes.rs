@@ -78,7 +78,7 @@ pub(super) fn summarize(types: &csharp::Types) -> (Scopes, Vec<Links>) {
                 .map(|base| csharp::base_type(base))
                 .collect();
             Links {
-                name: owner.clone(),
+                name: csharp::plain(owner).to_owned(),
                 public: class.public,
                 file_local: class.file_local,
                 receivers,

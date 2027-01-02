@@ -184,6 +184,7 @@ impl Declarations {
         names: impl IntoIterator<Item = (&'a str, bool, bool)>,
     ) {
         for (name, public, file_local) in names {
+            let name = super::plain(name);
             if file_local {
                 self.file_types
                     .insert((project.to_owned(), name.to_owned()));
@@ -251,7 +252,12 @@ impl Declarations {
     pub fn resolve(&self, projects: &Projects, project: &str, types: &mut Types) {
         let file_types: BTreeMap<_, _> = (types.keys().zip(types.values()))
             .filter(|(_, class)| class.file_local)
-            .map(|(name, _)| (super::plain(name).to_owned(), name.clone()))
+            .map(|(name, _)| {
+                (
+                    super::plain(name).to_owned(),
+                    super::whole(name).into_owned(),
+                )
+            })
             .collect();
         for (owner, class) in types {
             let view = View {

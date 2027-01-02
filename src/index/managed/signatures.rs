@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    csharp::{Access, Class, Method, Types, lookup::Scopes},
+    csharp::{Access, Class, Method, Types, is_zero, lookup::Scopes},
     graph::Site,
 };
 
@@ -54,6 +54,14 @@ struct Signature {
     #[serde(default, skip_serializing_if = "Access::is_open")]
     access: Access,
     operation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explicit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overrides: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    optional: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    variadic: bool,
 }
 
 pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
@@ -74,6 +82,10 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     is_static: m.is_static,
                     access: m.access,
                     operation: m.operation,
+                    explicit: m.explicit.clone(),
+                    overrides: m.overrides,
+                    optional: m.optional,
+                    variadic: m.variadic,
                 })
                 .collect();
             let reachable = |member: &&String| !class.private.contains(*member);
@@ -131,6 +143,10 @@ pub(super) fn decode(bytes: &[u8], scopes: &Scopes) -> serde_json::Result<Types>
                     is_static: m.is_static,
                     access: m.access,
                     operation: m.operation,
+                    explicit: m.explicit,
+                    overrides: m.overrides,
+                    optional: m.optional,
+                    variadic: m.variadic,
                     calls: Vec::new(),
                     effects: Vec::new(),
                 })

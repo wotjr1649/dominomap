@@ -23,7 +23,8 @@ type Names = HashMap<String, HashMap<String, Vec<String>>>;
 fn simple(owner: &str, class: &Class) -> bool {
     // A qualified type can contain a comment between tokens. Avoid persisting
     // the text or producing a different lookup key by stripping the comment.
-    let unsafe_key = |s: &str| s.contains(['/', '"', '\'', '#']);
+    // A `~` marks one of several parts of a class in one file.
+    let unsafe_key = |s: &str| s.contains(['/', '"', '\'', '#', '~']);
     if unsafe_key(owner)
         // Its identity names the file, which these summaries do not.
         || class.file_local
@@ -80,6 +81,10 @@ fn declarations_match(left: &Method, right: &Method) -> bool {
         && left.inheritable == right.inheritable
         && left.is_static == right.is_static
         && left.access == right.access
+        && left.explicit == right.explicit
+        && left.overrides == right.overrides
+        && left.optional == right.optional
+        && left.variadic == right.variadic
 }
 
 // What lookup reads besides method names.

@@ -189,21 +189,66 @@ pub(crate) fn constructions<'a>(types: impl Iterator<Item = &'a Class>) -> HashS
         .collect()
 }
 
+// A class with its project and full name.
+type Type<'a> = (&'a str, &'a str, &'a Class);
+
+// The classes of each full name, so that a name that another project declares,
+// or none, is found without reading every class.
+type ByName<'a> = HashMap<&'a str, Vec<Type<'a>>>;
+
+fn by_name(types: &Classes) -> ByName<'_> {
+    let mut found = ByName::new();
+    for ((project, name), class) in types {
+        found
+            .entry(name.as_str())
+            .or_default()
+            .push((project.as_str(), name.as_str(), class));
+    }
+    found
+}
+
+fn named<'a, 'b>(types: &'b ByName<'a>, name: &str) -> &'b [Type<'a>] {
+    types.get(name).map_or(&[], Vec::as_slice)
+}
+
 fn definition<'a>(
-    types: &'a Classes,
+    types: &ByName<'a>,
     projects: &Projects,
     project: &str,
     name: &str,
-) -> Option<(&'a str, &'a str, &'a Class)> {
-    let key = (project.to_owned(), name.to_owned());
-    let ((p, n), class) = types.get_key_value(&key).or_else(|| {
-        let mut choices = types
-            .iter()
-            .filter(|((p, n), class)| n == name && projects.shows(project, p, class.public));
-        let first = choices.next()?;
-        choices.next().is_none().then_some(first)
-    })?;
-    Some((p, n, class))
+) -> Option<Type<'a>> {
+    let same = named(types, name);
+    if let Some(own) = same.iter().find(|class| class.0 == project) {
+        return Some(*own);
+    }
+    let mut choices = same
+        .iter()
+        .filter(|(p, _, class)| projects.shows(project, p, class.public));
+    let first = choices.next()?;
+    choices.next().is_none().then_some(*first)
+}
+
+// Every class that a looked-up type can mean: the own project's, else all that
+// the project sees.
+fn all_definitions<'a>(
+    types: &ByName<'a>,
+    projects: &Projects,
+    project: &str,
+    target: &str,
+) -> Vec<Type<'a>> {
+    let mut found = Vec::new();
+    for name in names_of(target) {
+        let same = named(types, name);
+        let own = same.iter().any(|class| class.0 == project);
+        found.extend(same.iter().filter(|(p, _, class)| {
+            if own {
+                *p == project
+            } else {
+                projects.shows(project, p, class.public)
+            }
+        }));
+    }
+    found
 }
 
 // A name that lookup did not change belongs to the caller's namespace.
@@ -305,25 +350,26 @@ fn type_name(ty: &str) -> &str {
     }
 }
 
+fn primitive(ty: &str) -> bool {
+    matches!(
+        ty,
+        "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "char"
+            | "float"
+            | "double"
+            | "decimal"
+            | "bool"
+            | "string"
+            | "object"
+    )
+}
+
 // Never let an exact match on one parameter override a known mismatch on
 // another. User-defined conversions are outside this static subset.
 fn compatible(call: &Call, method: &Method) -> bool {
-    let primitive = |s: &str| {
-        matches!(
-            s,
-            "int"
-                | "uint"
-                | "long"
-                | "ulong"
-                | "char"
-                | "float"
-                | "double"
-                | "decimal"
-                | "bool"
-                | "string"
-                | "object"
-        )
-    };
     method
         .params
         .iter()
@@ -349,13 +395,75 @@ fn compatible(call: &Call, method: &Method) -> bool {
         })
 }
 
+// Whether C# certainly takes this method for these arguments, which the
+// reader knows only where every argument type settles it.
+fn sure(call: &Call, method: &Method) -> bool {
+    (method.params.iter().zip(&call.arg_types)).all(|(param, arg)| {
+        let param = type_name(param);
+        arg.as_deref().map(type_name).is_some_and(|arg| {
+            arg == param || param == "object" || primitive(arg) && primitive(param)
+        })
+    }) && compatible(call, method)
+}
+
+// Whether a method takes this many arguments only by leaving some out, or by
+// gathering them in its `params` array.
+fn takes_by_omission(call: &Call, method: &Method) -> bool {
+    let listed = method.params.len();
+    call.arity != listed
+        && call.arity + method.optional >= listed
+        && (call.arity < listed || method.variadic)
+}
+
+// Whether a nearer method hides or overrides a farther one of the same name.
+// Types are compared as written, without their namespaces and type arguments,
+// and a type parameter of the farther class stands for any type.
+fn covers(near: &Method, far: &Definition) -> bool {
+    near.params.len() == far.method.params.len()
+        && (near.params.iter().zip(&far.method.params)).all(|(near, param)| {
+            let param = base_name(type_name(param));
+            far.class.hidden.contains(param) || base_name(type_name(near)) == param
+        })
+}
+
+enum Hiding {
+    No,
+    May,
+    All,
+}
+
+// A nearer member of the name that holds a delegate is invoked instead of a
+// method farther away. C# passes over members that cannot be invoked.
+fn hiding(class: &Class, name: &str, inside: bool) -> Hiding {
+    if !inside && class.private.contains(name) {
+        return Hiding::No;
+    }
+    if class.events.contains(name) {
+        return Hiding::All;
+    }
+    let Some(ty) = (class.fields.get(name)).or_else(|| class.properties.get(name)) else {
+        return Hiding::No;
+    };
+    match base_name(ty.trim_end_matches('?')) {
+        "Action" | "Func" => Hiding::All,
+        "dynamic" => Hiding::May,
+        other => match ["Handler", "Callback", "Delegate"]
+            .iter()
+            .any(|end| other.ends_with(end))
+        {
+            true => Hiding::May,
+            false => Hiding::No,
+        },
+    }
+}
+
 // Each class that a looked-up type can mean.
 fn definitions<'a>(
-    types: &'a Classes,
+    types: &ByName<'a>,
     projects: &Projects,
     project: &str,
     target: &str,
-) -> Vec<(&'a str, &'a str, &'a Class)> {
+) -> Vec<Type<'a>> {
     names_of(target)
         .filter_map(|name| definition(types, projects, project, name))
         .collect()
@@ -389,9 +497,9 @@ fn inherits(class: &Class, base: &Class) -> bool {
 // scanned base lets derived classes see. `base.X` skips the class itself, and
 // only the caller's own class sees its private members.
 fn member<'a>(
-    types: &'a Classes,
+    types: &ByName<'a>,
     projects: &Projects,
-    (project, owner, class): (&'a str, &'a str, &'a Class),
+    (project, owner, class): Type<'a>,
     name: &str,
     from_base: bool,
     inside: bool,
@@ -425,7 +533,8 @@ fn member<'a>(
                     other |= class.nested.contains(name)
                         || own && class.hidden.contains(name)
                         || visible && class.events.contains(name)
-                        || (class.methods.iter()).any(|m| !m.constructor && m.name == name);
+                        || (class.methods.iter())
+                            .any(|m| !m.constructor && m.explicit.is_none() && m.name == name);
                 }
             }
             for (at, base) in class.bases.iter().enumerate() {
@@ -452,10 +561,10 @@ fn member<'a>(
 }
 
 // A nested type that a base declares hides a type of the same name.
-fn base_nests(
-    types: &Classes,
+fn base_nests<'a>(
+    types: &ByName<'a>,
     projects: &Projects,
-    (project, owner, class): (&str, &str, &Class),
+    (project, owner, class): Type<'a>,
     name: &str,
 ) -> bool {
     let mut todo = vec![(project, owner, class)];
@@ -488,7 +597,12 @@ fn prefer_own<'a>(view: &str, mut options: Vec<&'a Definition<'a>>) -> Vec<&'a D
 }
 
 // Whether the class of `from` derives from the type of `to`.
-fn derives(types: &Classes, projects: &Projects, from: &Definition, to: &Definition) -> bool {
+fn derives<'a>(
+    types: &ByName<'a>,
+    projects: &Projects,
+    from: &Definition<'a>,
+    to: &Definition,
+) -> bool {
     let mut todo = vec![(from.project, from.owner, from.class)];
     let mut seen = HashSet::new();
     while let Some((project, owner, class)) = todo.pop() {
@@ -512,7 +626,12 @@ fn derives(types: &Classes, projects: &Projects, from: &Definition, to: &Definit
 
 // A private method is called only inside its type, a protected one there and
 // in derived types, and one of a `file` type only in that file.
-fn accessible(types: &Classes, projects: &Projects, from: &Definition, to: &Definition) -> bool {
+fn accessible<'a>(
+    types: &ByName<'a>,
+    projects: &Projects,
+    from: &Definition<'a>,
+    to: &Definition,
+) -> bool {
     let inside = (from.project, from.owner) == (to.project, to.owner);
     match to.method.access {
         Access::Open => true,
@@ -528,23 +647,23 @@ fn accessible(types: &Classes, projects: &Projects, from: &Definition, to: &Defi
 #[derive(Clone, Copy)]
 struct Seen<'a, 'b> {
     methods: &'a Methods<'b>,
-    types: &'a Classes,
+    types: &'a ByName<'a>,
     projects: &'a Projects,
     view: &'a str,
 }
 
-// Methods or constructors of every type that a looked-up name can mean.
+// Methods or constructors of every type that a looked-up name can mean. The
+// own project comes first only among the types of one full name.
 fn matching_any<'a>(
     seen: Seen<'a, '_>,
-    d: &Definition,
+    d: &Definition<'a>,
     call: &Call,
     target: &str,
     name: &str,
 ) -> Vec<&'a Definition<'a>> {
-    let found = names_of(target)
+    names_of(target)
         .flat_map(|owner| matching(seen, d, call, owner, name))
-        .collect();
-    prefer_own(seen.view, found)
+        .collect()
 }
 
 fn candidates<'a>(methods: &'a Methods<'_>, name: &str) -> &'a [Definition<'a>] {
@@ -554,7 +673,7 @@ fn candidates<'a>(methods: &'a Methods<'_>, name: &str) -> &'a [Definition<'a>] 
 // Methods or constructors that `owner` itself declares and the caller can see.
 fn matching<'a>(
     seen: Seen<'a, '_>,
-    d: &Definition,
+    d: &Definition<'a>,
     call: &Call,
     owner: &str,
     name: &str,
@@ -571,6 +690,7 @@ fn matching<'a>(
                 && other.method.constructor == call.construction
                 && shows(d.project, other)
                 && shows(seen.view, other)
+                && other.method.explicit.is_none()
                 && (!proxy || (other.class.contract && other.method.operation))
                 && other.method.params.len() == call.arity
                 && !(chained && other.id == d.id)
@@ -583,7 +703,7 @@ fn matching<'a>(
 // Whether a constructor would answer this construction but for its access, or
 // for its type being internal to a referenced project. A static constructor is
 // open to all, so only a hidden type keeps it away.
-fn closed_constructor(seen: Seen, d: &Definition, call: &Call) -> bool {
+fn closed_constructor<'a>(seen: Seen<'a, '_>, d: &Definition<'a>, call: &Call) -> bool {
     let named = |found: &Option<String>, owner| {
         (found.as_deref()).is_some_and(|found| names_of(found).any(|name| name == owner))
     };
@@ -674,6 +794,206 @@ impl<'a> Selection<'a> {
     }
 }
 
+fn outside_base(name: &str) -> String {
+    format!(" | a base outside the sources may declare {name}")
+}
+
+// The declarations that C# would choose for a call on a type, through its base
+// classes and extended interfaces.
+struct Reach<'a> {
+    selection: Selection<'a>,
+    // Chosen from a base of the receiver's type.
+    inherited: bool,
+    // Why that choice is not certain.
+    guess: Option<String>,
+    // Nothing matched, and a base outside the sources may declare the name.
+    outside: bool,
+    // Nothing matched a `ShowDialog` call on an unscanned `Form`.
+    dialog: bool,
+    // Another caller could get another answer.
+    personal: bool,
+}
+
+// The nearest applicable method wins, even over a better match farther away.
+// Where argument types cannot tell whether a nearer one applies, farther ones
+// stay candidates.
+fn reach<'a>(
+    seen: Seen<'a, '_>,
+    d: &Definition<'a>,
+    call: &Call,
+    target: &str,
+    static_only: bool,
+) -> Reach<'a> {
+    let Seen {
+        methods,
+        types,
+        projects,
+        view,
+    } = seen;
+    let name = call.name.as_str();
+    let from_base = call.receiver == "base";
+    let proxy = matches!(call.receiver.as_str(), "base.Channel" | "Channel");
+    let same_name = candidates(methods, name);
+    // The methods of the name that these classes declare and the caller sees.
+    let declared = |level: &[Type<'a>]| -> Vec<&'a Definition<'a>> {
+        level
+            .iter()
+            .flat_map(|class| {
+                // Definitions are in the order of their project and class.
+                let key = (class.0, class.1);
+                let from = same_name.partition_point(|m| (m.project, m.owner) < key);
+                (same_name[from..].iter())
+                    .take_while(move |m| (m.project, m.owner) == key)
+                    .filter(|m| {
+                        !m.method.constructor
+                            && m.method.explicit.is_none()
+                            && (!static_only || m.method.is_static)
+                            && (!proxy || (m.class.contract && m.method.operation))
+                            && accessible(types, projects, d, m)
+                    })
+            })
+            .collect()
+    };
+
+    let mut level = all_definitions(types, projects, view, target);
+    let receivers: Vec<_> = level.iter().map(|class| (class.0, class.1)).collect();
+    let mut here = matching_any(seen, d, call, target, name);
+    here.retain(|m| !from_base && (!static_only || m.method.is_static));
+    let mut picked: Vec<&Definition> = Vec::new();
+    // Overrides, which run in place of a method that a farther class declares.
+    let mut waiting: Vec<&'a Definition<'a>> = Vec::new();
+    // Nearer methods, which hide the ones that they cover.
+    let mut nearer: Vec<&Method> = Vec::new();
+    // Nearer methods that could take the call with other parameters.
+    let mut omitting: Vec<&Definition> = Vec::new();
+    let mut visited = HashSet::new();
+    let (mut certain, mut incompatible, mut personal, mut dialog) = (false, false, false, false);
+    let (mut unscanned, mut crossed, mut several) = (false, false, false);
+    let (mut member, mut omitted, mut mixed) = (false, false, false);
+    let mut first = true;
+    loop {
+        let all = declared(&level);
+        personal |= all.iter().any(|m| !m.method.access.is_open());
+        let (overriding, plain): (Vec<_>, Vec<_>) =
+            here.into_iter().partition(|m| m.method.overrides);
+        incompatible |= (plain.iter().chain(&overriding)).any(|m| !compatible(call, m.method));
+        for m in overriding {
+            if compatible(call, m.method) && !waiting.iter().any(|w| covers(w.method, m)) {
+                waiting.push(m);
+            }
+        }
+        let mut found: Vec<_> = (plain.iter().copied())
+            .filter(|m| compatible(call, m.method) && !nearer.iter().any(|n| covers(n, m)))
+            .collect();
+        nearer.extend(plain.iter().map(|m| m.method));
+        // The nearest override of a method runs in its place.
+        for m in &mut found {
+            if let Some(at) = waiting.iter().position(|w| covers(w.method, m)) {
+                *m = waiting.remove(at);
+            }
+        }
+        if !found.is_empty() {
+            mixed |= !picked.is_empty();
+            omitted |= !omitting.is_empty();
+            crossed |= unscanned;
+            let chosen = Selection::rank(call, found).targets;
+            certain = chosen.iter().any(|m| sure(call, m.method));
+            picked.extend(chosen);
+            if certain {
+                break;
+            }
+        }
+        if !(first && from_base) {
+            omitting.extend(all.iter().filter(|m| takes_by_omission(call, m.method)));
+        }
+
+        let mut next: Vec<Type<'a>> = Vec::new();
+        for &(project, owner, class) in &level {
+            if !visited.insert((project, owner)) {
+                continue;
+            }
+            personal |= class.private.contains(name);
+            match hiding(class, name, (project, owner) == (d.project, d.owner)) {
+                Hiding::All => continue,
+                Hiding::May => member = true,
+                Hiding::No => {}
+            }
+            // Two parts of a class can both name its one base class.
+            let mut base_class = None;
+            for (at, base) in class.bases.iter().enumerate() {
+                let found = all_definitions(types, projects, project, &qualified(owner, base));
+                let extends = class.extends.contains(&at);
+                if found.is_empty() {
+                    unscanned |= class.interface || extends;
+                    dialog |= extends
+                        && name == "ShowDialog"
+                        && call.arity <= 1
+                        && matches!(base.as_str(), "Form" | "System.Windows.Forms.Form");
+                    continue;
+                }
+                let found: Vec<_> = (found.into_iter())
+                    .filter(|base| inherits(class, base.2))
+                    .collect();
+                several |= found.len() > 1;
+                for base in found {
+                    let key = (base.0, base.1);
+                    if !class.interface {
+                        several |= base_class.replace(key).is_some_and(|other| other != key);
+                    }
+                    if !visited.contains(&key) && !next.iter().any(|n| (n.0, n.1) == key) {
+                        next.push(base);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+        first = false;
+        here = declared(&level);
+        here.retain(|m| m.method.params.len() == call.arity);
+    }
+    // An override also answers where no nearer method certainly does.
+    if !certain && !waiting.is_empty() {
+        let chosen = Selection::rank(call, waiting).targets;
+        mixed |= !picked.is_empty() && !chosen.is_empty();
+        picked.extend(chosen);
+    }
+    let inherited = (picked.iter()).any(|m| !receivers.contains(&(m.project, m.owner)));
+    let guess = if !inherited {
+        None
+    } else if several {
+        Some("several base types match".into())
+    } else if crossed {
+        Some(format!("a base outside the sources may declare {name}"))
+    } else if member {
+        Some(format!(
+            "a nearer member named {name} may be what is called"
+        ))
+    } else if omitted {
+        Some("a nearer method with optional or params parameters may take this call".into())
+    } else {
+        mixed.then(|| "a nearer method may take these arguments".into())
+    };
+    if omitted && inherited {
+        picked.extend(omitting);
+    }
+    let nothing = picked.is_empty();
+    Reach {
+        inherited,
+        guess,
+        outside: nothing && unscanned,
+        dialog: nothing && dialog,
+        personal,
+        selection: Selection {
+            incompatible: nothing && incompatible,
+            targets: picked,
+            statics: Vec::new(),
+        },
+    }
+}
+
 impl Graph {
     pub(crate) fn node(
         &mut self,
@@ -742,6 +1062,7 @@ impl Graph {
         scanned: &HashSet<String>,
     ) {
         let graph = self;
+        let by_name = &by_name(types);
         let leading = leading(scanned);
         // A constructor with nothing to follow is not part of the graph.
         let dead = |m: &Method| m.constructor && !leading.contains(m.name.as_str());
@@ -789,7 +1110,14 @@ impl Graph {
                 } else {
                     "method"
                 };
-                let mut label = format!("{}.{}", readable(owner), method.name);
+                // An explicit implementation is named with its interface.
+                let mut label = match &method.explicit {
+                    Some(interface) => {
+                        let interface = base_name(interface);
+                        format!("{}.{interface}.{}", readable(owner), method.name)
+                    }
+                    None => format!("{}.{}", readable(owner), method.name),
+                };
                 if counts[&method.name] > 1 {
                     label += &format!("({})", method.params.join(","));
                     if method.static_constructor {
@@ -845,6 +1173,7 @@ impl Graph {
                     let targets: Vec<_> = candidates(&methods, handler)
                         .iter()
                         .filter(|d| d.project == project && d.owner == owner)
+                        .filter(|d| d.method.explicit.is_none())
                         .collect();
                     if targets.is_empty() {
                         graph.stop(button, event, &format!("Missing event handler {handler}"))
@@ -965,7 +1294,7 @@ impl Graph {
                     let cache = rebind.map(|_| &mut decisions);
                     let seen = Seen {
                         methods: &methods,
-                        types,
+                        types: by_name,
                         projects,
                         view: project,
                     };
@@ -976,7 +1305,7 @@ impl Graph {
                             && !class.bases.is_empty()
                             && let Some(name) = dotted(written)
                             && let Some(first) = name.split('.').next()
-                            && base_nests(types, projects, (project, owner, class), first)
+                            && base_nests(by_name, projects, (project, owner, class), first)
                         {
                             target = format!("?{name}");
                         }
@@ -1084,7 +1413,7 @@ impl Graph {
                     .then(|| format!("several types match {name}"));
                 let selection = Selection::rank(call, options);
                 let base = base_type(base);
-                self.emit_call(d, index, &readable(&base), &selection, None, guess);
+                self.emit_call(d, index, &readable(&base), &selection, None, guess, false);
                 return;
             }
             unmatched |= scanned.contains(&if call.arity == 0 {
@@ -1112,25 +1441,46 @@ impl Graph {
         d: &'a Definition<'a>,
         index: usize,
         (written, target, guess): (&str, String, Option<String>),
-        cache: Option<&mut HashMap<Lookup<'a>, Selection<'a>>>,
+        cache: Option<&mut HashMap<Lookup<'a>, Reach<'a>>>,
     ) {
-        let Seen {
-            methods,
-            types,
-            projects,
-            view,
-        } = seen;
         let call = &d.method.calls[index];
         let proxy = matches!(call.receiver.as_str(), "base.Channel" | "Channel");
-        let mut guess = guess.or_else(|| {
+        let guess = guess.or_else(|| {
             target
                 .contains('|')
                 .then(|| format!("several types match {}", readable(written)))
         });
-        let direct = |target: &str| matching_any(seen, d, call, target, &call.name);
+        if call.construction {
+            let options = matching_any(seen, d, call, &target, &call.name);
+            // Where only access keeps the constructor away, the call is still a
+            // gap to report. A static constructor runs all the same.
+            if options.iter().all(|t| t.method.static_constructor)
+                && closed_constructor(seen, d, call)
+            {
+                let reason = format!(
+                    "No matching definition for {}.{}",
+                    readable(written),
+                    call.name
+                );
+                self.stop(d.id, &call.site, &reason);
+                for target in options.iter().filter(|t| t.id != d.id) {
+                    self.link(
+                        d.id,
+                        target.id,
+                        &call.site,
+                        "Static constructor, which runs at most once",
+                        Flow::Reset,
+                        true,
+                    );
+                }
+                return;
+            }
+            let selection = Selection::rank(call, options);
+            self.emit_call(d, index, written, &selection, None, guess, false);
+            return;
+        }
         if let Some(cache) = cache
             && !proxy
-            && !call.construction
             && !matches!(call.receiver.as_str(), "this" | "base")
             && call.name != "ShowDialog"
         {
@@ -1139,127 +1489,67 @@ impl Graph {
                 .then_some(d.owner);
             let key = Lookup {
                 project: d.project,
-                view,
+                view: seen.view,
                 inside,
                 owner: target,
                 method: &call.name,
                 arity: call.arity,
                 arguments: &call.arg_types,
             };
-            let selection = cache
-                .entry(key)
-                .or_insert_with_key(|key| Selection::rank(call, direct(&key.owner)));
-            self.emit_call(d, index, written, selection, None, guess);
-            return;
-        }
-        let mut options = direct(&target);
-        let explicit_base = call.receiver == "base";
-        let mut inherited = false;
-        if !call.construction
-            && (matches!(call.receiver.as_str(), "this" | "base") || call.name == "ShowDialog")
-            && (explicit_base || !options.iter().any(|target| compatible(call, target.method)))
-        {
-            let mut current = definitions(types, projects, view, &target);
-            let mut visited = HashSet::new();
-            loop {
-                let mut next = Vec::new();
-                let mut dialog = false;
-                for (project, owner, class) in current {
-                    if class.contract || !visited.insert((project, owner)) {
-                        continue;
-                    }
-                    let Some(base) = class.bases.first() else {
-                        continue;
-                    };
-                    let found = definitions(types, projects, project, &qualified(owner, base));
-                    dialog |= found.is_empty()
-                        && call.name == "ShowDialog"
-                        && call.arity <= 1
-                        && matches!(base.as_str(), "Form" | "System.Windows.Forms.Form");
-                    next.extend(found.into_iter().filter(|base| inherits(class, base.2)));
-                }
-                if next.is_empty() && dialog {
-                    let target = display(d.project, &format!("{}.ShowDialog", call.receiver));
-                    let id = self.node(
-                        "evidence",
-                        target,
-                        call.site.clone(),
-                        self.nodes[d.id].dirty,
-                    );
-                    self.link(
-                        d.id,
-                        id,
-                        &call.site,
-                        "WinForms dialog call",
-                        Flow::Reset,
-                        false,
-                    );
-                    return;
-                }
-                if next.is_empty() || next.iter().any(|(_, _, parent)| parent.contract) {
-                    break;
-                }
-                if next.len() > 1 {
-                    guess.get_or_insert_with(|| "several base types match".into());
-                }
-                let available: Vec<_> = candidates(methods, &call.name)
-                    .iter()
-                    .filter(|target| {
-                        (next.iter()).any(|&(p, o, _)| target.project == p && target.owner == o)
-                            && target.method.inheritable
-                            && target.method.params.len() == call.arity
-                            && compatible(call, target.method)
-                    })
-                    .collect();
-                if !available.is_empty() {
-                    options = available;
-                    inherited = true;
-                    break;
-                }
-                current = next;
-            }
-            if explicit_base && !inherited {
-                self.stop(
-                    d.id,
-                    &call.site,
-                    &format!("No matching base definition for {}", call.name),
-                );
+            if let Some(found) = cache.get(&key) {
+                self.reached(d, index, written, found, guess);
                 return;
             }
-        }
-        // Where only access keeps the constructor away, the call is still a gap
-        // to report. A static constructor runs all the same.
-        if call.construction
-            && options.iter().all(|t| t.method.static_constructor)
-            && closed_constructor(seen, d, call)
-        {
-            let reason = format!(
-                "No matching definition for {}.{}",
-                readable(written),
-                call.name
-            );
-            self.stop(d.id, &call.site, &reason);
-            for target in options.iter().filter(|t| t.id != d.id) {
-                self.link(
-                    d.id,
-                    target.id,
-                    &call.site,
-                    "Static constructor, which runs at most once",
-                    Flow::Reset,
-                    true,
-                );
+            let found = reach(seen, d, call, &key.owner, false);
+            self.reached(d, index, written, &found, guess);
+            if !found.personal {
+                cache.insert(key, found);
             }
             return;
         }
-        let via = inherited.then_some("Call to inherited method");
-        self.emit_call(
-            d,
-            index,
-            written,
-            &Selection::rank(call, options),
-            via,
-            guess,
-        );
+        let found = reach(seen, d, call, &target, false);
+        self.reached(d, index, written, &found, guess);
+    }
+
+    fn reached(
+        &mut self,
+        d: &Definition,
+        index: usize,
+        written: &str,
+        found: &Reach,
+        guess: Option<String>,
+    ) {
+        let call = &d.method.calls[index];
+        if call.receiver == "base" && found.selection.targets.is_empty() {
+            let mut reason = format!("No matching base definition for {}", call.name);
+            if found.outside {
+                reason.push_str(&outside_base(&call.name));
+            }
+            self.stop(d.id, &call.site, &reason);
+            return;
+        }
+        if found.dialog {
+            let target = display(d.project, &format!("{}.ShowDialog", call.receiver));
+            let id = self.node(
+                "evidence",
+                target,
+                call.site.clone(),
+                self.nodes[d.id].dirty,
+            );
+            self.link(
+                d.id,
+                id,
+                &call.site,
+                "WinForms dialog call",
+                Flow::Reset,
+                false,
+            );
+            return;
+        }
+        let via = found.inherited.then_some("Call to inherited method");
+        let guess = guess.or_else(|| found.guess.clone());
+        let selection = &found.selection;
+        self.emit_call(d, index, written, selection, via, guess, found.outside);
     }
 
     // A receiver that this class does not type: a member inherited from a
@@ -1269,7 +1559,7 @@ impl Graph {
         seen: Seen<'a, 'a>,
         d: &'a Definition<'a>,
         index: usize,
-        cache: Option<&mut HashMap<Lookup<'a>, Selection<'a>>>,
+        cache: Option<&mut HashMap<Lookup<'a>, Reach<'a>>>,
     ) -> bool {
         let Seen {
             types, projects, ..
@@ -1321,14 +1611,26 @@ impl Graph {
                         .then(|| format!("several types match {first}"))
                 });
                 if shared.is_empty() {
-                    let mut options = matching_any(seen, d, call, ty, &call.name);
-                    options.retain(|target| target.method.is_static);
-                    if options.is_empty() {
+                    let found = reach(seen, d, call, ty, true);
+                    let selection = &found.selection;
+                    if selection.targets.is_empty() && !selection.incompatible {
                         return false;
                     }
-                    let selection = Selection::rank(call, options);
-                    let via = Some("Call on static type");
-                    self.emit_call(d, index, &call.receiver, &selection, via, guess);
+                    let via = match found.inherited {
+                        true => "Call to inherited method",
+                        false => "Call on static type",
+                    };
+                    let guess = guess.or(found.guess);
+                    let receiver = &call.receiver;
+                    self.emit_call(
+                        d,
+                        index,
+                        receiver,
+                        &found.selection,
+                        Some(via),
+                        guess,
+                        false,
+                    );
                     return true;
                 }
                 // `Type.Member.Method()` needs a static member.
@@ -1362,6 +1664,8 @@ impl Graph {
         }
     }
 
+    // `outside` says that a base outside the sources may declare a missing name.
+    #[allow(clippy::too_many_arguments)]
     fn emit_call(
         &mut self,
         d: &Definition,
@@ -1370,6 +1674,7 @@ impl Graph {
         selection: &Selection,
         via: Option<&str>,
         guess: Option<String>,
+        outside: bool,
     ) {
         let call = &d.method.calls[index];
         let proxy = matches!(call.receiver.as_str(), "base.Channel" | "Channel");
@@ -1393,11 +1698,12 @@ impl Graph {
             ) {
                 // A sibling call may resolve successfully. Keep this gap at
                 // its call site even when the method has other outgoing edges.
-                self.stop(
-                    d.id,
-                    &call.site,
-                    &format!("No matching definition for {}.{}", readable(ty), call.name),
-                );
+                let mut reason =
+                    format!("No matching definition for {}.{}", readable(ty), call.name);
+                if outside {
+                    reason.push_str(&outside_base(&call.name));
+                }
+                self.stop(d.id, &call.site, &reason);
             }
             return;
         }
