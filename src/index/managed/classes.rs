@@ -9,24 +9,30 @@ use super::{Member, Summary};
 use crate::{
     csharp::{
         self, base_name,
-        lookup::{Using, candidates, namespace_of},
+        lookup::{Scopes, Using, candidates, namespace_of},
     },
     project::Projects,
 };
 
 // Names as the file wrote them. The plan looks up each one, since any name that
-// lookup can reach may change what a call means.
+// lookup can reach may change what a call means. The directives that a class
+// sees are in the file's `Scopes`.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Links {
     pub(super) name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) public: bool,
-    pub(super) usings: Vec<Using>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) file_local: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receivers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bases: Vec<String>,
     // Types of members that other classes can reach: through the class name,
     // and from a derived class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     statics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inherited: Vec<String>,
 }
 
@@ -40,8 +46,9 @@ fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     found
 }
 
-pub(super) fn summarize(types: &csharp::Types) -> Vec<Links> {
-    types
+pub(super) fn summarize(types: &csharp::Types) -> (Scopes, Vec<Links>) {
+    let scopes = Scopes::new(types.values().map(|class| &class.usings));
+    let links = types
         .iter()
         .map(|(owner, class)| {
             // Keep potential receivers even when no method matched. A partial
@@ -73,14 +80,15 @@ pub(super) fn summarize(types: &csharp::Types) -> Vec<Links> {
             Links {
                 name: owner.clone(),
                 public: class.public,
-                usings: class.usings.clone(),
+                file_local: class.file_local,
                 receivers,
                 bases: distinct(bases.iter().map(String::as_str)),
                 statics: reachable(true),
                 inherited: reachable(false),
             }
         })
-        .collect()
+        .collect();
+    (scopes, links)
 }
 
 #[derive(Default)]
@@ -141,30 +149,30 @@ pub(super) fn plan(
             (earlier, prior_hash.unwrap_or(file.hash)),
         ];
         for (owners, hash) in snapshots.into_iter().take(1 + usize::from(changed[id])) {
-            let types = &summaries[hash].links;
+            let summary = &summaries[hash];
             for project in owners {
-                for class in types {
+                for (at, class) in summary.links.iter().enumerate() {
                     let owners = declarations.entry(&class.name).or_default();
                     let other = *owners.entry(project).or_insert(id);
                     if other != id {
                         links[id].parts.push(other);
                         links[other].parts.push(id);
                     }
-                    sources.push((id, project, class));
+                    sources.push((id, project, class, summary.scopes.get(at)));
                 }
             }
         }
     }
     let short: HashSet<&str> = declarations.keys().map(|name| base_name(name)).collect();
     // The files and projects that declare any name a written type can reach.
-    let reached = |class: &Links, names: &[String]| {
-        let aliased = class.usings.iter().any(|using| using.alias.is_some());
+    let reached = |class: &Links, usings: &[Using], names: &[String]| {
+        let aliased = usings.iter().any(|using| using.alias.is_some());
         let mut found = Vec::new();
         for written in names {
             if !aliased && !short.contains(base_name(written)) {
                 continue;
             }
-            for name in candidates(namespace_of(&class.name), &class.usings, written) {
+            for name in candidates(namespace_of(&class.name), usings, written) {
                 if let Some(declared) = declarations.get(name.as_str()) {
                     found.extend(declared.iter().map(|(&project, &file)| (project, file)));
                 }
@@ -180,9 +188,9 @@ pub(super) fn plan(
     let mut inherited = Vec::new();
     // References are directional. A missing external type is not a shared
     // declaration and must not connect all of its users to each other.
-    for &(id, project, class) in &sources {
+    for &(id, project, class, usings) in &sources {
         for (names, base) in [(&class.receivers, false), (&class.bases, true)] {
-            for (target, to) in reached(class, names) {
+            for (target, to) in reached(class, usings, names) {
                 let (was, visible) = sees(project, target);
                 if !was && !visible {
                     continue;
@@ -199,7 +207,7 @@ pub(super) fn plan(
             }
         }
         for (names, from_derived) in [(&class.statics, false), (&class.inherited, true)] {
-            for (target, to) in reached(class, names) {
+            for (target, to) in reached(class, usings, names) {
                 let (was, visible) = sees(project, target);
                 if was || visible {
                     inherited.push((id, to, from_derived));
@@ -293,11 +301,13 @@ fn changing_one_consumer_does_not_pull_in_the_other_consumer() {
     for (i, text) in source.iter().enumerate() {
         let mut types = csharp::Types::new();
         csharp::extract("", text, &mut types).unwrap();
+        let (scopes, links) = summarize(&types);
         summaries.insert(
             hashes[i].clone(),
             Summary {
                 calls: vec![],
-                links: summarize(&types),
+                scopes,
+                links,
                 method_calls: super::methods::encode(&types).unwrap(),
                 names: Default::default(),
             },

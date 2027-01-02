@@ -28,14 +28,64 @@ fn is_zero(depth: &usize) -> bool {
     *depth == 0
 }
 
+// The directive lists of one file, each stored once, and which of them each of
+// its classes sees. The classes are counted in the order of `Types`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Scopes {
+    #[serde(rename = "l")]
+    lists: Vec<Vec<Using>>,
+    // Empty where all classes see the first list.
+    #[serde(rename = "c", default, skip_serializing_if = "Vec::is_empty")]
+    classes: Vec<usize>,
+}
+
+impl Scopes {
+    pub fn new<'a>(usings: impl Iterator<Item = &'a Vec<Using>>) -> Self {
+        let mut lists: Vec<Vec<Using>> = Vec::new();
+        let mut classes: Vec<_> = usings
+            .map(|list| {
+                lists
+                    .iter()
+                    .position(|known| known == list)
+                    .unwrap_or_else(|| {
+                        lists.push(list.clone());
+                        lists.len() - 1
+                    })
+            })
+            .collect();
+        if lists.len() < 2 {
+            classes.clear();
+        }
+        Self { lists, classes }
+    }
+
+    pub fn get(&self, class: usize) -> &[Using] {
+        let list = self.classes.get(class).copied().unwrap_or(0);
+        self.lists.get(list).map_or(&[], Vec::as_slice)
+    }
+}
+
 // `A.B<int, T>.C` names `A.B\`2.C`. Arrays, tuples and expressions name no type
 // here.
 pub(crate) fn dotted(written: &str) -> Option<String> {
     let mut name = String::new();
     let mut depth = 0usize;
+    // Open tuples and array ranks, whose commas separate no type arguments.
+    let mut grouped = 0usize;
     let mut arguments = 0usize;
-    for c in written.chars() {
+    let mut chars = written.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            '/' if depth > 0 && chars.peek() == Some(&'/') => {
+                chars.find(|&c| c == '\n');
+            }
+            '/' if depth > 0 && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                chars.find(|&c| std::mem::replace(&mut last, c) == '*' && c == '/');
+            }
+            '(' | '[' if depth > 0 => grouped += 1,
+            ')' | ']' if depth > 0 => grouped = grouped.saturating_sub(1),
             '<' => {
                 if depth == 0 {
                     arguments = 1;
@@ -48,7 +98,7 @@ pub(crate) fn dotted(written: &str) -> Option<String> {
                     name.push_str(&format!("`{arguments}"));
                 }
             }
-            ',' if depth == 1 => arguments += 1,
+            ',' if depth == 1 && grouped == 0 => arguments += 1,
             _ if depth > 0 => {}
             c if c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '`') => name.push(c),
             _ => return None,
@@ -122,21 +172,33 @@ pub(crate) struct Declarations {
     // A type is public in a project when any part of it there says so.
     types: HashMap<String, BTreeMap<String, bool>>,
     namespaces: HashMap<String, BTreeSet<String>>,
+    // The `file` types, by project. Only their own file looks them up.
+    file_types: BTreeSet<(String, String)>,
 }
 
 impl Declarations {
-    pub fn add<'a>(&mut self, project: &str, names: impl IntoIterator<Item = (&'a str, bool)>) {
-        for (name, public) in names {
-            match self.types.get_mut(name) {
-                Some(projects) => match projects.get_mut(project) {
-                    Some(known) => *known |= public,
+    // Each type as its name, whether it is public and whether it is a `file` type.
+    pub fn add<'a>(
+        &mut self,
+        project: &str,
+        names: impl IntoIterator<Item = (&'a str, bool, bool)>,
+    ) {
+        for (name, public, file_local) in names {
+            if file_local {
+                self.file_types
+                    .insert((project.to_owned(), name.to_owned()));
+            } else {
+                match self.types.get_mut(name) {
+                    Some(projects) => match projects.get_mut(project) {
+                        Some(known) => *known |= public,
+                        None => {
+                            projects.insert(project.to_owned(), public);
+                        }
+                    },
                     None => {
-                        projects.insert(project.to_owned(), public);
+                        let projects = BTreeMap::from([(project.to_owned(), public)]);
+                        self.types.insert(name.to_owned(), projects);
                     }
-                },
-                None => {
-                    let projects = BTreeMap::from([(project.to_owned(), public)]);
-                    self.types.insert(name.to_owned(), projects);
                 }
             }
             let mut namespace = namespace_of(name);
@@ -156,15 +218,16 @@ impl Declarations {
         }
     }
 
-    // Whether a type that both declare is public in one and not in the other.
-    // Such an edit changes what other projects' names mean.
+    // Whether a type that both declare is public in one and not in the other, or
+    // the `file` types differ. Such an edit changes what names elsewhere mean.
     pub fn access_changed(&self, other: &Self) -> bool {
-        self.types.iter().any(|(name, projects)| {
+        let public = self.types.iter().any(|(name, projects)| {
             projects.iter().any(|(project, public)| {
                 let now = other.types.get(name).and_then(|p| p.get(project));
                 now.is_some_and(|now| now != public)
             })
-        })
+        });
+        public || self.file_types != other.file_types
     }
 
     // The namespaces that each of these projects can name.
@@ -186,6 +249,10 @@ impl Declarations {
 
     // Write each looked-up name of one file's declarations in full.
     pub fn resolve(&self, projects: &Projects, project: &str, types: &mut Types) {
+        let file_types: BTreeSet<_> = (types.iter())
+            .filter(|(_, class)| class.file_local)
+            .map(|(name, _)| name.clone())
+            .collect();
         for (owner, class) in types {
             let view = View {
                 declared: self,
@@ -194,6 +261,8 @@ impl Declarations {
                 namespace: namespace_of(owner),
                 usings: &class.usings,
                 hidden: &class.hidden,
+                file_types: &file_types,
+                any_access: false,
             };
             let members: BTreeMap<_, _> = class
                 .fields
@@ -211,6 +280,13 @@ impl Declarations {
             }
             for call in class.methods.iter_mut().flat_map(|m| &mut m.calls) {
                 call.target = call.local_type.as_deref().and_then(|ty| view.resolve(ty));
+                if call.construction && call.target.is_none() {
+                    let any = View {
+                        any_access: true,
+                        ..view
+                    };
+                    call.hidden_target = call.local_type.as_deref().and_then(|ty| any.resolve(ty));
+                }
                 // An alias can construct a class of another name.
                 if call.construction
                     && let Some(full) = call.target.as_deref()
@@ -234,6 +310,7 @@ impl Declarations {
 }
 
 // What the directives and namespace around one declaration can see.
+#[derive(Clone, Copy)]
 struct View<'a> {
     declared: &'a Declarations,
     projects: &'a Projects,
@@ -242,13 +319,22 @@ struct View<'a> {
     usings: &'a [Using],
     // Nested types and type parameters.
     hidden: &'a BTreeSet<String>,
+    // The `file` types of the file that writes the name.
+    file_types: &'a BTreeSet<String>,
+    // Take the internal types of referenced projects as visible.
+    any_access: bool,
 }
 
 impl View<'_> {
     fn has_type(&self, name: &str) -> bool {
-        self.declared.types.get(name).is_some_and(|to| {
-            (to.iter()).any(|(to, &public)| self.projects.shows(self.project, to, public))
-        })
+        self.file_types.contains(name)
+            || self.declared.types.get(name).is_some_and(|to| {
+                let shows = |(to, &public): (&String, &bool)| {
+                    self.projects
+                        .shows(self.project, to, public || self.any_access)
+                };
+                to.iter().any(shows)
+            })
     }
 
     fn has_namespace(&self, name: &str) -> bool {
@@ -381,6 +467,10 @@ mod tests {
         assert!(candidates("Shop", &usings, "Rows[]").is_empty());
         assert_eq!(dotted("A.B<C.D<E, F>>.G").as_deref(), Some("A.B`1.G"));
         assert_eq!(dotted("Map<int, List<int>>").as_deref(), Some("Map`2"));
+        let grouped = "Box<(int A, (int, int)[,] B) /* , > */>";
+        assert_eq!(dotted(grouped).as_deref(), Some("Box`1"));
+        assert_eq!(dotted("Box<int // , >\n[,,]>").as_deref(), Some("Box`1"));
+        assert_eq!(dotted("Box<int>[]"), None);
         assert_eq!(dotted("a.B()"), None);
     }
 }

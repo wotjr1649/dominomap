@@ -498,13 +498,14 @@ fn derives(types: &Classes, projects: &Projects, from: &Definition, to: &Definit
 }
 
 // A private method is called only inside its type, a protected one there and
-// in derived types.
+// in derived types, and one of a `file` type only in that file.
 fn accessible(types: &Classes, projects: &Projects, from: &Definition, to: &Definition) -> bool {
     let inside = (from.project, from.owner) == (to.project, to.owner);
     match to.method.access {
         Access::Open => true,
         Access::Private => inside,
         Access::Protected => inside || derives(types, projects, from, to),
+        Access::File => from.method.site.file == to.method.site.file,
     }
 }
 
@@ -570,26 +571,21 @@ fn matching<'a>(
 // for its type being internal to a referenced project. A static constructor is
 // open to all, so only a hidden type keeps it away.
 fn closed_constructor(seen: Seen, d: &Definition, call: &Call) -> bool {
-    let Some(written) = call.local_type.as_deref() else {
-        return false;
+    let named = |found: &Option<String>, owner| {
+        (found.as_deref()).is_some_and(|found| names_of(found).any(|name| name == owner))
     };
-    let names = lookup_names(namespace_of(d.owner), &d.class.usings, written);
     candidates(seen.methods, &call.name).iter().any(|other| {
         other.method.constructor
             && other.method.params.len() == call.arity
             && seen.projects.references(d.project, other.project)
-            && match call.target.as_deref() {
-                Some(found) => {
-                    names_of(found).any(|name| name == other.owner)
-                        && !accessible(seen.types, seen.projects, d, other)
-                }
+            && if call.target.is_some() {
+                named(&call.target, other.owner) && !accessible(seen.types, seen.projects, d, other)
+            } else {
                 // Lookup passes over a type that another project keeps to itself.
-                None => {
-                    let shown = seen
-                        .projects
-                        .shows(d.project, other.project, other.class.public);
-                    !shown && names.iter().any(|name| name == other.owner)
-                }
+                let shown = seen
+                    .projects
+                    .shows(d.project, other.project, other.class.public);
+                !shown && named(&call.hidden_target, other.owner)
             }
     })
 }

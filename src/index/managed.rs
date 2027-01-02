@@ -9,7 +9,7 @@ use super::{Changed, Facts, Update, merge_types};
 use crate::{
     csharp::{
         self,
-        lookup::{Declarations, namespace_of},
+        lookup::{Declarations, Scopes, namespace_of},
     },
     graph::{
         Classes, Graph, Site, SqlTargets, constructions, leading, method_names, receiver_type,
@@ -24,6 +24,8 @@ mod signatures;
 
 pub(super) struct Summary {
     calls: Vec<String>,
+    // The directives that the classes in `links` see.
+    scopes: Scopes,
     links: Vec<classes::Links>,
     method_calls: Vec<u8>,
     names: Names,
@@ -37,11 +39,15 @@ struct Names {
     // `base T` marks a class `T` that calls `base(...)`.
     unknown: Vec<String>,
     // Fields and properties, as (class, member).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     typed: Vec<(String, String)>,
     // Calls as (class, receiver, method) that another part's member can type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     open: Vec<(String, String, String)>,
-    // The file declares `InternalsVisibleTo`. Facts of an older reader lack
-    // this, which also shows that their other facts are old.
+    // The file declares `InternalsVisibleTo`. Rows of an older reader lack this
+    // name, which sends the refresh to a full comparison before it reads any
+    // other facts of theirs.
+    #[serde(rename = "f")]
     friend: bool,
 }
 
@@ -97,6 +103,17 @@ fn names(types: &csharp::Types) -> Names {
     }
 }
 
+impl Summary {
+    // Each declared type, as `Declarations` takes it.
+    fn declarations(&self) -> impl Iterator<Item = (&str, bool, bool)> {
+        (self.links.iter()).map(|links| (links.name.as_str(), links.public, links.file_local))
+    }
+
+    fn declares_like(&self, other: &Self) -> bool {
+        self.names.friend == other.names.friend && self.declarations().eq(other.declarations())
+    }
+}
+
 pub(super) struct Cache<'db> {
     calls: Statement<'db>,
     links: Statement<'db>,
@@ -122,11 +139,11 @@ impl<'db> Cache<'db> {
     pub(super) fn remember(&mut self, hash: &[u8], types: &csharp::Types) -> Result<Summary> {
         let mut calls: Vec<_> = constructions(types.values()).into_iter().collect();
         calls.sort_unstable();
-        let links = classes::summarize(types);
+        let (scopes, links) = classes::summarize(types);
         self.calls
             .execute(params![hash, serde_json::to_vec(&calls)?])?;
         self.links
-            .execute(params![hash, serde_json::to_vec(&links)?])?;
+            .execute(params![hash, serde_json::to_vec(&(&scopes, &links))?])?;
         self.signatures
             .execute(params![hash, signatures::encode(types)?])?;
         let method_calls = methods::encode(types)?;
@@ -136,6 +153,7 @@ impl<'db> Cache<'db> {
             .execute(params![hash, serde_json::to_vec(&names)?])?;
         Ok(Summary {
             calls,
+            scopes,
             links,
             method_calls,
             names,
@@ -167,11 +185,13 @@ fn summaries<'a>(
     )?;
     let mut rows = cached.query([])?;
     while let Some(row) = rows.next()? {
+        let (scopes, links) = serde_json::from_slice(row.get_ref(2)?.as_blob()?)?;
         all.insert(
             row.get(0)?,
             Summary {
                 calls: serde_json::from_slice(row.get_ref(1)?.as_blob()?)?,
-                links: serde_json::from_slice(row.get_ref(2)?.as_blob()?)?,
+                scopes,
+                links,
                 method_calls: Vec::new(),
                 names: serde_json::from_slice(row.get_ref(3)?.as_blob()?)?,
             },
@@ -295,6 +315,15 @@ pub(super) fn update(
     let mut old_namespaces = HashSet::new();
     let mut namespaces = HashSet::new();
     let mut membership = Vec::new();
+    // Where no edit can change what the files declare, the earlier namespaces,
+    // declarations and friends equal the current ones. They are then not built:
+    // an ordinary body edit would repeat that work for every file.
+    let redeclared = before.is_some()
+        || previous.iter().any(|(path, earlier)| {
+            paths.get(path).is_some_and(|now| {
+                deleted.contains(path) || !summaries[earlier].declares_like(&summaries[now])
+            })
+        });
     for (path, hash) in &paths {
         let owners = if deleted.contains(path) {
             Vec::new()
@@ -311,16 +340,17 @@ pub(super) fn update(
             let summary = &summaries[previous.get(path).unwrap_or(hash)];
             old_calls.extend(summary.calls.iter().cloned());
             old_names.extend(summary.names.declared.iter().cloned());
-            if summary.names.friend {
-                old_friends.extend(prior.iter().cloned());
-            }
-            for links in &summary.links {
-                let namespace = namespace_of(&links.name);
-                old_namespaces.extend(prior.iter().map(|p| (p.clone(), namespace.to_owned())));
-            }
-            for project in prior {
-                let types = (summary.links.iter()).map(|links| (links.name.as_str(), links.public));
-                before_declared.add(project, types);
+            if redeclared {
+                if summary.names.friend {
+                    old_friends.extend(prior.iter().cloned());
+                }
+                for links in &summary.links {
+                    let namespace = namespace_of(&links.name);
+                    old_namespaces.extend(prior.iter().map(|p| (p.clone(), namespace.to_owned())));
+                }
+                for project in prior {
+                    before_declared.add(project, summary.declarations());
+                }
             }
         }
         if !owners.is_empty() {
@@ -331,13 +361,14 @@ pub(super) fn update(
             if summary.names.friend {
                 friends.extend(owners.iter().cloned());
             }
-            for links in &summary.links {
-                let namespace = namespace_of(&links.name);
-                namespaces.extend(owners.iter().map(|p| (p.clone(), namespace.to_owned())));
+            if redeclared {
+                for links in &summary.links {
+                    let namespace = namespace_of(&links.name);
+                    namespaces.extend(owners.iter().map(|p| (p.clone(), namespace.to_owned())));
+                }
             }
             for project in &owners {
-                let types = (summary.links.iter()).map(|links| (links.name.as_str(), links.public));
-                declared.add(project, types);
+                declared.add(project, summary.declarations());
                 let members = summary.names.typed.iter();
                 typed.extend(members.map(|(class, member)| (project.clone(), class, member)));
             }
@@ -368,29 +399,31 @@ pub(super) fn update(
     if old_calls != calls {
         return Ok(None);
     }
-    // A namespace that appears or disappears changes what a dotted name or a
-    // `using` target means, also where no declared type name changes.
-    if old_namespaces != namespaces {
-        return Ok(None);
-    }
-    // So does one that a reference shows or hides, a type that other projects
-    // gain or lose sight of, and a new friend. Such edits are rare.
-    if before.is_some() {
-        let viewers: BTreeSet<_> = (old_namespaces.iter().chain(&namespaces))
-            .map(|(project, _)| project.clone())
-            .collect();
-        if before_declared.visible_namespaces(old, &viewers)
-            != declared.visible_namespaces(projects, &viewers)
-        {
-            return Ok(None);
-        }
-    }
     let mut seeing = projects.clone();
     for project in &friends {
         seeing.befriend(project);
     }
-    if before_declared.access_changed(&declared) || old_friends != *seeing.friends() {
-        return Ok(None);
+    if redeclared {
+        // A namespace that appears or disappears changes what a dotted name or
+        // a `using` target means, also where no declared type name changes.
+        if old_namespaces != namespaces {
+            return Ok(None);
+        }
+        // So does one that a reference shows or hides, a type that other
+        // projects gain or lose sight of, and a new friend. Such edits are rare.
+        if before.is_some() {
+            let viewers: BTreeSet<_> = (old_namespaces.iter().chain(&namespaces))
+                .map(|(project, _)| project.clone())
+                .collect();
+            if before_declared.visible_namespaces(old, &viewers)
+                != declared.visible_namespaces(projects, &viewers)
+            {
+                return Ok(None);
+            }
+        }
+        if before_declared.access_changed(&declared) || old_friends != *seeing.friends() {
+            return Ok(None);
+        }
     }
     for (owners, (class, receiver, name)) in open {
         if !(owners.iter()).all(|p| typed.contains(&(p.clone(), class, receiver))) {
@@ -444,8 +477,13 @@ pub(super) fn update(
             &mut changed,
         )?;
     }
-    drop(summaries);
     let load = plan.load();
+    // Signatures leave out the directives, which the file's summary holds.
+    let scopes: HashMap<&Vec<u8>, Scopes> = (membership.iter().enumerate())
+        .filter(|(i, _)| load[*i] && !plan.dirty[*i])
+        .map(|(_, member)| (member.hash, summaries[member.hash].scopes.clone()))
+        .collect();
+    drop(summaries);
     let dirty = plan.dirty;
     let mut files = HashSet::new();
     let mut classes = Classes::new();
@@ -466,7 +504,10 @@ pub(super) fn update(
                 types(&mut read, hash)?
             } else {
                 signatures.query_row([hash], |row| {
-                    Ok(signatures::decode(row.get_ref(0)?.as_blob()?))
+                    Ok(signatures::decode(
+                        row.get_ref(0)?.as_blob()?,
+                        &scopes[hash],
+                    ))
                 })??
             };
             if !dirty[i] {

@@ -50,6 +50,9 @@ pub(crate) struct Class {
     // A part of it is declared `public`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
+    // A `file` type, which only its own file can name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_local: bool,
     // The positions in `bases` that can name a base class: the first entry of a
     // class, unless it is named like an interface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -252,6 +255,7 @@ impl Class {
         (self.extends).extend(other.extends.iter().map(|at| at + offset));
         self.bases.extend(other.bases);
         self.public |= other.public;
+        self.file_local |= other.file_local;
         self.contract |= other.contract;
         self.channel = other.channel.or_else(|| self.channel.take());
         for (adapter, commands) in other.commands {
@@ -316,13 +320,15 @@ pub(crate) enum RowState {
     Deleted,
 }
 
-// Who may call a method. `internal` counts as open.
+// Who may call a method. `internal` counts as open, and `File` is a member of a
+// `file` type.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum Access {
     #[default]
     Open,
     Protected,
     Private,
+    File,
 }
 
 impl Access {
@@ -399,6 +405,10 @@ pub(crate) struct Call {
     pub target: Option<String>,
     #[serde(skip)]
     pub static_type: Option<(String, String)>,
+    // Where a construction means no type: the ones it would mean if the
+    // internal types of referenced projects were visible.
+    #[serde(skip)]
+    pub hidden_target: Option<String>,
 }
 
 impl Call {
@@ -971,6 +981,7 @@ impl Body<'_, '_> {
             this_member: false,
             target: None,
             static_type: None,
+            hidden_target: None,
         });
     }
 
@@ -1109,6 +1120,7 @@ impl Body<'_, '_> {
             this_member,
             target: None,
             static_type: None,
+            hidden_target: None,
         });
 
         // Keep state evidence for locally created tables and explicit filtered copies.
@@ -1478,6 +1490,8 @@ fn read_class(
         node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
     class.partial |= modified(node, "partial", source);
     class.public |= modified(node, "public", source);
+    let file_local = modified(node, "file", source);
+    class.file_local |= file_local;
     if let Some(list) = child(node, "base_list") {
         // A primary constructor gives the base class its arguments here.
         let entries = children(list).filter(|n| n.kind() != "argument_list" && !n.is_extra());
@@ -1561,6 +1575,10 @@ fn read_class(
             Access::Private
         } else {
             Access::Open
+        };
+        let access = match access {
+            Access::Open | Access::Protected if file_local => Access::File,
+            _ => access,
         };
         if let Some(initializer) = child(member, "constructor_initializer") {
             walk.initializer(initializer, field(member, "name", source));

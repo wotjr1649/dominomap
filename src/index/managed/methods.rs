@@ -220,9 +220,9 @@ pub(super) fn narrow(
             // Every name that a call judged again can mean.
             let mut looked = HashSet::new();
             for (owner, methods) in calls {
-                let links = &summaries[file.hash].links;
-                let usings = (links.iter().find(|links| links.name == owner))
-                    .map_or(&[][..], |links| &links.usings);
+                let summary = &summaries[file.hash];
+                let usings = (summary.links.iter().position(|links| links.name == owner))
+                    .map_or(&[][..], |at| summary.scopes.get(at));
                 let selected = mask
                     .entry(owner.clone())
                     .or_insert_with(|| vec![false; methods.len()]);

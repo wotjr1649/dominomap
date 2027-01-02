@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    csharp::{Access, Class, Method, Types, lookup::Using},
+    csharp::{Access, Class, Method, Types, lookup::Scopes},
     graph::Site,
 };
 
@@ -31,8 +31,8 @@ struct Declaration {
     events: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     hidden: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    usings: Vec<Using>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    file_local: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,7 +95,7 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     statics: named(&class.statics),
                     events: named(&class.events),
                     hidden: class.hidden.clone(),
-                    usings: class.usings.clone(),
+                    file_local: class.file_local,
                 },
             )
         })
@@ -103,11 +103,13 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&declarations)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
+// `scopes` holds the directives, by the position of each class.
+pub(super) fn decode(bytes: &[u8], scopes: &Scopes) -> serde_json::Result<Types> {
     let declarations: BTreeMap<String, Declaration> = serde_json::from_slice(bytes)?;
     Ok(declarations
         .into_iter()
-        .map(|(name, class)| {
+        .enumerate()
+        .map(|(at, (name, class))| {
             let methods = class
                 .methods
                 .into_iter()
@@ -141,7 +143,8 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Types> {
                     statics: class.statics,
                     events: class.events,
                     hidden: class.hidden,
-                    usings: class.usings,
+                    file_local: class.file_local,
+                    usings: scopes.get(at).to_vec(),
                     ..Class::default()
                 },
             )

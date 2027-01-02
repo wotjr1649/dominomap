@@ -1127,6 +1127,44 @@ fn an_internal_type_of_another_project_is_not_visible() {
     check(&[], &["confirmed"]);
 }
 
+// A directive of another part does not make a hidden type the one that a
+// construction means.
+#[test]
+fn a_hidden_constructor_is_judged_by_the_directives_of_its_own_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    projects(root, &[("Data", &[]), ("Ui", &["Data"])]);
+    let kit = "namespace Lib { class Kit { public Kit() { Kit.Warm(); } static void Warm() { } } }";
+    write(root, "Data/Kit.cs", kit);
+    // `Kit` is a type outside the sources here.
+    let form = form("using Ext;", "Acme.Ui", "", "new Kit(); Fill();")
+        .replace("class OrderForm", "partial class OrderForm");
+    write(root, "Ui/Form.cs", &form);
+    let part = "using Lib; namespace Acme.Ui { partial class OrderForm { void Fill() { } } }";
+    write(root, "Ui/Part.cs", part);
+    let reported = |count: usize| {
+        let out = trace(root);
+        let found = out.matches("No matching definition for Kit.Kit").count();
+        assert_eq!(found, count, "{out}");
+    };
+    reported(0);
+    write(
+        root,
+        "Ui/Form.cs",
+        &form.replace("Fill();", "Fill(); Fill();"),
+    );
+    reported(0);
+    // In the part that writes the directive, it is the hidden type.
+    write(root, "Ui/Part.cs", &part.replace("{ }", "{ new Kit(); }"));
+    reported(1);
+    write(
+        root,
+        "Data/Kit.cs",
+        &kit.replace("Kit.Warm();", "Kit.Warm(); Kit.Warm();"),
+    );
+    reported(1);
+}
+
 // A base that is not scanned may declare a member that wins over a type name.
 // An interface cannot, and a namespace is not taken for a member.
 #[test]
@@ -1187,4 +1225,127 @@ fn a_static_call_stays_confirmed_unless_an_unscanned_base_class_could_win() {
     let mut used = links(&out, FROM, "Acme.Data.Services.Use");
     used.sort_unstable();
     assert_eq!(used, ["confirmed", "inferred"], "{out}");
+}
+
+// The commas of a tuple, an array rank or a comment separate no type arguments.
+#[test]
+fn only_a_comma_between_type_arguments_adds_a_type_parameter() {
+    let lib = "namespace Acme.Data {
+        public class Audit { public static void Write() { } }
+        public class Other { public void Save() { } }
+        public class Helper { public Helper() { Audit.Write(); } }
+        public class Base<T> { public Base() { Audit.Write(); } protected void Load() { }
+            protected Other Kept; }
+        public class Quiet<T> { public Quiet() { new Helper(); } }
+        public class Box<T> { public static void Make() { } public void Use() { } }
+        public class Box<T, U> { public static void Make() { } } }";
+    let derived = "using Acme.Data; namespace Acme.Ui {
+        public class Tupled : Base<(int, int)> { public Tupled() { }
+            public void Fill() { Load(); Kept.Save(); } }
+        public class Gridded : Base<int[,]> { public Gridded() { }
+            public void Fill() { Load(); Kept.Save(); } }
+        public class Noted : Base<int /* key, value */> { public Noted() { } }
+        public class Lined : Base<int // key, value
+            > { public Lined() { } }
+        public class TupledQuiet : Quiet<(int, int)> { public TupledQuiet() { } }
+        public class GriddedQuiet : Quiet<int[,]> { public GriddedQuiet() { } } }";
+    let members = "Box<(int, string)> tupled; Box<int[,]> gridded;
+        Box<int /* > , < */> noted; Box<System.Tuple<int, (int, int)[]>> nested;";
+    let calls = "new Tupled().Fill(); new Gridded().Fill(); new Noted(); new Lined();
+        new TupledQuiet(); new GriddedQuiet();
+        tupled.Use(); gridded.Use(); noted.Use(); nested.Use();
+        Box<(int, string)>.Make(); Box<int[,]>.Make(); Wide.Make();";
+    let usings = "using Acme.Data; using Wide = Acme.Data.Box<(int, int)>;";
+    let dir = sources(&[
+        ("Form.cs", &form(usings, "Acme.Ui", members, calls)),
+        ("Lib.cs", lib),
+        ("Derived.cs", derived),
+    ]);
+    let out = trace(dir.path());
+    assert_confirmed(&out, "Acme.Data.Box<>.Use", 4);
+    assert_confirmed(&out, "Acme.Data.Box<>.Make", 3);
+    assert_confirmed(&out, "Acme.Data.Box<,>.Make", 0);
+    let confirmed = |from: &str, to: &str| {
+        let found = links(&out, &format!("Acme.{from}"), &format!("Acme.Data.{to}"));
+        assert_eq!(found, ["confirmed"], "{from} -> {to}: {out}");
+    };
+    for derived in ["Tupled", "Gridded", "Noted", "Lined"] {
+        confirmed(&format!("Ui.{derived}.{derived}"), "Base<>.Base");
+    }
+    for derived in ["TupledQuiet", "GriddedQuiet"] {
+        confirmed(&format!("Ui.{derived}.{derived}"), "Quiet<>.Quiet");
+    }
+    for derived in ["Tupled", "Gridded"] {
+        confirmed(&format!("Ui.{derived}.Fill"), "Base<>.Load");
+        confirmed(&format!("Ui.{derived}.Fill"), "Other.Save");
+    }
+}
+
+// A `file` type means nothing outside its file, where C# reads on.
+#[test]
+fn a_file_type_is_seen_only_in_its_own_file() {
+    let local = "namespace Acme.Ui {
+        file class Repo { public static void Save() { } public void Use() { } }
+        public class Near { public void Fill() { Repo.Save(); new Repo().Use(); } } }";
+    let shared = "namespace Acme.Ui {
+        file class Settings { public static Lib.Other Current; } }";
+    let lib = "namespace Lib {
+        public class Repo { public static void Save() { } public void Use() { } }
+        public class Other { public void Save() { } }
+        public class Third { public void Save() { } }
+        public class Settings { public static Third Current; } }";
+    let form = |usings| {
+        form(
+            usings,
+            "Acme.Ui",
+            "Repo kept;",
+            "Repo.Save(); kept.Use(); new Repo().Use(); new Near().Fill();
+             Settings.Current.Save();",
+        )
+    };
+    let dir = sources(&[
+        ("Form.cs", &form("using Lib;")),
+        ("Local.cs", local),
+        ("Shared.cs", shared),
+        ("Lib.cs", lib),
+    ]);
+    let near = "Acme.Ui.Near.Fill";
+    let check = |open: bool| {
+        let out = trace(dir.path());
+        let (seen, hidden) = if open {
+            ("Acme.Ui", "Lib")
+        } else {
+            ("Lib", "Acme.Ui")
+        };
+        assert_confirmed(&out, &format!("{seen}.Repo.Save"), 1);
+        assert_confirmed(&out, &format!("{seen}.Repo.Use"), 2);
+        assert_confirmed(&out, &format!("{hidden}.Repo.Save"), 0);
+        assert_confirmed(&out, &format!("{hidden}.Repo.Use"), 0);
+        let member = if open { "Lib.Other" } else { "Lib.Third" };
+        assert_confirmed(&out, &format!("{member}.Save"), 1);
+        for name in ["Acme.Ui.Repo.Save", "Acme.Ui.Repo.Use"] {
+            assert_eq!(links(&out, near, name), ["confirmed"], "{out}");
+        }
+    };
+    check(false);
+    write(dir.path(), "Local.cs", &local.replace("file ", ""));
+    write(dir.path(), "Shared.cs", &shared.replace("file ", "public "));
+    check(true);
+    write(dir.path(), "Local.cs", local);
+    write(dir.path(), "Shared.cs", shared);
+    check(false);
+    // A body edit of the declaring file leaves the others as they are.
+    let more = local.replace("Repo.Save(); new", "Repo.Save(); Repo.Save(); new");
+    write(dir.path(), "Local.cs", &more);
+    let out = trace(dir.path());
+    let twice = ["confirmed", "confirmed"];
+    assert_eq!(links(&out, near, "Acme.Ui.Repo.Save"), twice, "{out}");
+
+    // Without another type of that name, nothing outside the file is linked.
+    write(dir.path(), "Form.cs", &form(""));
+    let out = trace(dir.path());
+    for name in ["Acme.Ui.Repo.Save", "Acme.Ui.Repo.Use", "Lib.Repo.Save"] {
+        assert_confirmed(&out, name, 0);
+        assert!(links(&out, FROM, name).is_empty(), "{out}");
+    }
 }
