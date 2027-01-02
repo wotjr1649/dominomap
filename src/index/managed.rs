@@ -47,7 +47,7 @@ struct Names {
     // The file declares `InternalsVisibleTo`. Rows of an older reader lack this
     // name, which sends the refresh to a full comparison before it reads any
     // other facts of theirs.
-    #[serde(rename = "f")]
+    #[serde(rename = "f2")]
     friend: bool,
 }
 
@@ -510,6 +510,7 @@ pub(super) fn update(
                     ))
                 })??
             };
+            let types = csharp::localize(path, types);
             if !dirty[i] {
                 for project in &owners {
                     changed

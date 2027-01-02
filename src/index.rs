@@ -218,7 +218,7 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v11\0"),
+        "cs" => sum.update(b"evidence-v12\0"),
         "csproj" => sum.update(b"project-v3\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v6\0"),
@@ -584,7 +584,7 @@ pub(crate) fn refresh(
             &mut classes,
             file,
             owners,
-            (*types).clone(),
+            csharp::localize(file, (*types).clone()),
             &declared,
             projects,
         );

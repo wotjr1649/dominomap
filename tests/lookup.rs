@@ -1349,3 +1349,202 @@ fn a_file_type_is_seen_only_in_its_own_file() {
         assert!(links(&out, FROM, name).is_empty(), "{out}");
     }
 }
+
+#[test]
+fn a_type_parameter_hides_a_type_only_where_it_is_declared() {
+    let lib = "namespace Lib {
+        public class OrderStore { public static void Clear() { } public void Save() { } }
+        public class Repo { public static void Clear() { } public void Save() { } }
+        public class Shape<Repo> { public void Keep<OrderStore>() { } } }";
+    let members = "OrderStore store;
+        void Helper<OrderStore>() { }
+        void Own<OrderStore>(OrderStore item) {
+            item.Save(); OrderStore kept = item; kept.Save(); OrderStore.Clear(); }
+        void Local() { void Inner<Repo>(Repo r) { r.Save(); } Repo.Clear(); }";
+    let derived = "using Lib; namespace Acme.Ui {
+        public class Derived : Shape<int> {
+            public void Fill() { Repo.Clear(); OrderStore.Clear(); } } }";
+    let calls = "OrderStore.Clear(); store.Save(); Own(1); Local(); new Derived().Fill();";
+    let text = form("using Lib;", "Acme.Ui", members, calls);
+    let dir = sources(&[("Form.cs", &text), ("Lib.cs", lib), ("Derived.cs", derived)]);
+    let own = "Acme.Ui.OrderForm.Own";
+    let check = |generic: bool| {
+        let out = trace(dir.path());
+        assert_confirmed(&out, "Lib.OrderStore.Clear", 1);
+        assert_confirmed(&out, "Lib.OrderStore.Save", 1);
+        for to in ["Lib.OrderStore.Clear", "Lib.Repo.Clear"] {
+            let found = links(&out, "Acme.Ui.Derived.Fill", to);
+            assert_eq!(found, ["confirmed"], "{to}: {out}");
+        }
+        let local = "Acme.Ui.OrderForm.Local";
+        assert_eq!(links(&out, local, "Lib.Repo.Clear"), ["confirmed"], "{out}");
+        assert!(links(&out, local, "Lib.Repo.Save").is_empty(), "{out}");
+        let saves = if generic { 0 } else { 2 };
+        let found = links(&out, own, "Lib.OrderStore.Save");
+        assert_eq!(found, vec!["confirmed"; saves], "{out}");
+        let found = links(&out, own, "Lib.OrderStore.Clear");
+        assert_eq!(found.len(), usize::from(!generic), "{out}");
+    };
+    check(true);
+    write(
+        dir.path(),
+        "Form.cs",
+        &text.replace("Own<OrderStore>", "Own"),
+    );
+    check(false);
+    write(dir.path(), "Form.cs", &text);
+    check(true);
+    // A nested type of a base does hide the name in a derived class.
+    let nested = lib.replace("public void Keep", "public class Repo { } public void Keep");
+    write(dir.path(), "Lib.cs", &nested);
+    let out = trace(dir.path());
+    let found = links(&out, "Acme.Ui.Derived.Fill", "Lib.Repo.Clear");
+    assert!(found.is_empty(), "{out}");
+}
+
+#[test]
+fn a_class_takes_members_only_from_its_base_class() {
+    let lib = "namespace Lib { public static class Repo { public static void Clear() { } } }";
+    let shape = "namespace Acme.Ui {
+        public class Cache { public void Clear() { } }
+        public class Shape { protected Cache Repo; } }";
+    let types = "using Lib; namespace Acme.Ui {
+        public interface IHasRepo { Cache Repo { get; } }
+        public interface IMore : IHasRepo { public void Both() { Repo.Clear(); } }
+        public interface Holder { class Repo { } }
+        public interface IPing { public void Ping() { } protected static void Poke() { } }
+        public class Held : IHasRepo {
+            Cache IHasRepo.Repo => null;
+            public void Fill() { Repo.Clear(); } }
+        public class Named : Holder { public void Fill() { Repo.Clear(); } }
+        public class Pinged : IPing { public void Fill() { this.Ping(); IPing.Poke(); } }
+        public class Shaped : Shape { public void Fill() { Repo.Clear(); } } }";
+    let calls = "new Held().Fill(); new Named().Fill(); new Pinged().Fill();
+        new Shaped().Fill(); IMore more; more.Both();";
+    let text = form("", "Acme.Ui", "", calls);
+    let dir = sources(&[
+        ("Form.cs", &text),
+        ("Lib.cs", lib),
+        ("Shape.cs", shape),
+        ("Types.cs", types),
+    ]);
+    let imported = "Lib.Repo.Clear";
+    let member = "Acme.Ui.Cache.Clear";
+    let check = |class: bool| {
+        let out = trace(dir.path());
+        let shaped = if class { member } else { imported };
+        let expected = [
+            ("Held.Fill", imported),
+            ("Named.Fill", imported),
+            ("Shaped.Fill", shaped),
+            ("IMore.Both", member),
+        ];
+        for (from, to) in expected {
+            let from = format!("Acme.Ui.{from}");
+            assert_eq!(links(&out, &from, to), ["confirmed"], "{from}: {out}");
+            let other = if to == member { imported } else { member };
+            assert!(links(&out, &from, other).is_empty(), "{from}: {out}");
+        }
+        for to in ["Acme.Ui.IPing.Ping", "Acme.Ui.IPing.Poke"] {
+            let found = links(&out, "Acme.Ui.Pinged.Fill", to);
+            assert!(found.is_empty(), "{to}: {out}");
+        }
+    };
+    check(true);
+    // The base class becomes an interface, which gives a class no member.
+    let interface = shape.replace(
+        "public class Shape { protected Cache Repo; }",
+        "public interface Shape { Cache Repo { get; } }",
+    );
+    write(dir.path(), "Shape.cs", &interface);
+    check(false);
+    write(dir.path(), "Shape.cs", shape);
+    check(true);
+}
+
+#[test]
+fn a_file_type_is_its_own_type() {
+    let lib = "namespace Lib {
+        public class First { public void Save() { } }
+        public class Second { public void Save() { } }
+        public class Third { public void Save() { } } }";
+    let filed = |store: &str, user: &str| {
+        format!(
+            "namespace Acme.Ui {{
+            file class Services {{
+                public static Lib.{store} Store;
+                public Services() {{ }}
+                public void Run() {{ Store.Save(); this.Lost(); }} }}
+            public class {user} {{
+                public void Fill() {{ Services.Store.Save(); new Services().Run(); }} }} }}"
+        )
+    };
+    let plain = "namespace Acme.Ui {
+        public class Services {
+            public static Lib.Third Store;
+            public static void Clear() { }
+            public void Run() { } }
+        public class Third {
+            public void Fill() { Services.Store.Save(); new Services().Run(); Services.Clear(); } } }";
+    let record = "namespace Acme.Ui {
+        file record Services { public static void Clear() { } }
+        public class Fourth { public void Fill() { Services.Clear(); } } }";
+    let calls = "new First().Fill(); new Second().Fill(); new Third().Fill(); new Fourth().Fill();";
+    let text = form("", "Acme.Ui", "", calls);
+    let first = filed("First", "First");
+    let dir = sources(&[
+        ("Form.cs", &text),
+        ("Lib.cs", lib),
+        ("First.cs", &first),
+        ("Second.cs", &filed("Second", "Second")),
+        ("Plain.cs", plain),
+        ("Record.cs", record),
+    ]);
+    let check = || {
+        let out = trace(dir.path());
+        for name in ["First", "Second", "Third"] {
+            let from = format!("Acme.Ui.{name}.Fill");
+            for store in ["First", "Second", "Third"] {
+                let found = links(&out, &from, &format!("Lib.{store}.Save"));
+                let expected = usize::from(name == store);
+                assert_eq!(found, vec!["confirmed"; expected], "{from} {store}: {out}");
+            }
+            let found = links(&out, &from, "Acme.Ui.Services.Run");
+            assert_eq!(found, ["confirmed"], "{from}: {out}");
+        }
+        // Each `Run` of a `file` type writes to its own store.
+        for store in ["First", "Second"] {
+            let found = links(&out, "Acme.Ui.Services.Run", &format!("Lib.{store}.Save"));
+            assert_eq!(found, ["confirmed"], "{store}: {out}");
+        }
+        let clear = "Acme.Ui.Services.Clear";
+        assert_eq!(
+            links(&out, "Acme.Ui.Third.Fill", clear),
+            ["confirmed"],
+            "{out}"
+        );
+        assert!(
+            links(&out, "Acme.Ui.Fourth.Fill", clear).is_empty(),
+            "{out}"
+        );
+        assert!(
+            !out.contains("No matching definition for Services.Services"),
+            "{out}"
+        );
+        // Reports name a `file` type as the sources do.
+        let lost = "No matching definition for Acme.Ui.Services.Lost";
+        assert!(out.contains(lost), "{out}");
+        assert!(!out.contains("Services#"), "{out}");
+    };
+    check();
+    // A body edit, then the `file` type moves to another file.
+    let more = first.replace(
+        "new Services().Run();",
+        "new Services().Run(); this.Fill();",
+    );
+    write(dir.path(), "First.cs", &more);
+    check();
+    fs::remove_file(dir.path().join("First.cs")).unwrap();
+    write(dir.path(), "Moved.cs", &first);
+    check();
+}

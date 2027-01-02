@@ -44,9 +44,15 @@ pub(crate) struct Class {
     pub private: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub events: BTreeSet<String>,
-    // Nested types and type parameters, which hide a type of the same name.
+    // The class's type parameters, which hide a type of the same name in it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<String>,
+    // Nested types, which hide that name here and in derived types.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested: BTreeSet<String>,
+    // An interface takes members from those it extends; a class does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interface: bool,
     // A part of it is declared `public`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public: bool,
@@ -65,6 +71,30 @@ pub(crate) struct Class {
     pub members: BTreeMap<String, String>,
 }
 
+// Parts a `file` type's name from the file that makes it a type of its own.
+const LOCAL: char = '#';
+
+// The name that the sources write.
+pub(crate) fn plain(name: &str) -> &str {
+    name.split_once(LOCAL).map_or(name, |(written, _)| written)
+}
+
+// Two files can each declare a `file` type of one name, also beside an ordinary
+// type of that name. Each is a type of its own, so its identity names its file.
+pub(crate) fn localize(file: &str, types: Types) -> Types {
+    if !types.values().any(|class| class.file_local) {
+        return types;
+    }
+    let path: String = file.bytes().map(|byte| format!("{byte:02x}")).collect();
+    types
+        .into_iter()
+        .map(|(name, class)| match class.file_local {
+            true => (format!("{name}{LOCAL}{path}"), class),
+            false => (name, class),
+        })
+        .collect()
+}
+
 // `global::Shop.Repo<Order>` names the type `Shop.Repo\`1`.
 pub(crate) fn base_type(base: &str) -> String {
     let name = dotted(base).unwrap_or_else(|| base.to_owned());
@@ -77,11 +107,12 @@ pub(crate) fn base_name(base: &str) -> &str {
     let name = base.split('<').next().unwrap_or(base);
     let name = name.trim_start_matches("global::");
     let name = name.rsplit('.').next().unwrap_or(name);
-    name.split('`').next().unwrap_or(name)
+    name.split(['`', LOCAL]).next().unwrap_or(name)
 }
 
 // A name as reports show it: `Box\`2` reads `Box<,>`.
 pub(crate) fn readable(name: &str) -> Cow<'_, str> {
+    let name = plain(name);
     let mut parts = name.split('`');
     let first = parts.next().unwrap_or(name);
     if first.len() == name.len() {
@@ -249,6 +280,8 @@ impl Class {
         self.private.extend(other.private);
         self.events.extend(other.events);
         self.hidden.extend(other.hidden);
+        self.nested.extend(other.nested);
+        self.interface |= other.interface;
         self.members.extend(other.members);
         self.usings.extend(other.usings);
         let offset = self.bases.len();
@@ -396,6 +429,10 @@ pub(crate) struct Call {
     // The receiver starts with a name that this method declares.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    // The type parameters of the method and its local functions around this
+    // call, which hide a type of the same name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generics: Vec<String>,
     // The receiver is written `this.X`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub this_member: bool,
@@ -641,6 +678,8 @@ struct Body<'s, 'c> {
     local_functions: BTreeSet<String>,
     // Every name that the whole member declares, in any scope.
     declared: &'c BTreeSet<String>,
+    // The type parameters in scope.
+    generics: Vec<String>,
     // Inside any lambda or local function.
     nested: bool,
     // Inside one that is not known to run.
@@ -858,6 +897,7 @@ impl Body<'_, '_> {
             effects: Vec::new(),
             local_functions: self.local_functions.clone(),
             declared: self.declared,
+            generics: self.generics.clone(),
             nested: true,
             deferred: false,
         };
@@ -978,6 +1018,7 @@ impl Body<'_, '_> {
             site: Site::new(self.file, node.start_position().row + 1),
             arg_fields: Vec::new(),
             hidden: false,
+            generics: Vec::new(),
             this_member: false,
             target: None,
             static_type: None,
@@ -1117,6 +1158,7 @@ impl Body<'_, '_> {
             forwards: simple_call && flow.is_some_and(|f| f.forwards),
             site,
             hidden,
+            generics: self.generics.clone(),
             this_member,
             target: None,
             static_type: None,
@@ -1325,7 +1367,10 @@ impl Body<'_, '_> {
                 return;
             }
             "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
+                let outer = self.generics.len();
+                self.generics.extend(type_parameters(node, src));
                 self.later(node);
+                self.generics.truncate(outer);
                 return;
             }
             _ => {}
@@ -1409,16 +1454,21 @@ fn directives(node: Node<'_>, ns: &str, source: &str, usings: &mut Vec<Using>) {
     }
 }
 
-fn type_parameters(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
-    if let Some(list) = child(node, "type_parameter_list") {
-        names.extend(children(list).map(|p| field(p, "name", source).to_owned()));
-    }
+fn type_parameters(node: Node<'_>, source: &str) -> Vec<String> {
+    let list = child(node, "type_parameter_list");
+    let parameters = list
+        .into_iter()
+        .flat_map(children)
+        .filter(|p| !p.is_extra());
+    parameters
+        .map(|p| field(p, "name", source).to_owned())
+        .collect()
 }
 
 // Properties, events and nested names, and which fields are shared or private.
 fn members(node: Node<'_>, body: Node<'_>, source: &str, class: &mut Class) {
     let interface = node.kind() == "interface_declaration";
-    type_parameters(node, source, &mut class.hidden);
+    class.hidden.extend(type_parameters(node, source));
     for member in children(body) {
         let modifiers: Vec<_> = children(member)
             .filter(|n| n.kind() == "modifier")
@@ -1457,14 +1507,13 @@ fn members(node: Node<'_>, body: Node<'_>, source: &str, class: &mut Class) {
                     .insert(name.into(), field(member, "type", source).into());
                 found.push(name);
             }
-            "method_declaration" => type_parameters(member, source, &mut class.hidden),
             "class_declaration"
             | "interface_declaration"
             | "struct_declaration"
             | "enum_declaration"
             | "record_declaration"
             | "delegate_declaration" => {
-                class.hidden.insert(type_name(member, source));
+                class.nested.insert(type_name(member, source));
             }
             _ => {}
         }
@@ -1486,8 +1535,9 @@ fn read_class(
     blocks: &guards::Blocks,
     class: &mut Class,
 ) {
-    class.contract |=
-        node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
+    let interface = node.kind() == "interface_declaration";
+    class.interface |= interface;
+    class.contract |= interface && attribute(node, "ServiceContract", source);
     class.partial |= modified(node, "partial", source);
     class.public |= modified(node, "public", source);
     let file_local = modified(node, "file", source);
@@ -1557,6 +1607,7 @@ fn read_class(
             effects: Vec::new(),
             local_functions: BTreeSet::new(),
             declared: &declared,
+            generics: type_parameters(member, source),
             nested: false,
             deferred: false,
         };
@@ -1701,7 +1752,9 @@ fn declarations(
             | "enum_declaration"
             | "record_declaration"
             | "delegate_declaration" => {
-                types.entry(qualified).or_default().public |= modified(decl, "public", source);
+                let class = types.entry(qualified).or_default();
+                class.public |= modified(decl, "public", source);
+                class.file_local |= modified(decl, "file", source);
             }
             "namespace_declaration" => {
                 if let Some(body) = decl.child_by_field_name("body") {

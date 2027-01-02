@@ -379,6 +379,12 @@ enum Named<'a> {
     },
 }
 
+// A class takes members from its base class only, and an interface takes them
+// from the interfaces that it extends.
+fn inherits(class: &Class, base: &Class) -> bool {
+    class.interface || !base.interface
+}
+
 // What `name` means in a class: its own member, else the nearest one that a
 // scanned base lets derived classes see. `base.X` skips the class itself, and
 // only the caller's own class sees its private members.
@@ -416,7 +422,8 @@ fn member<'a>(
                     found.1.insert(target);
                     found.2 &= shared;
                 } else {
-                    other |= class.hidden.contains(name)
+                    other |= class.nested.contains(name)
+                        || own && class.hidden.contains(name)
                         || visible && class.events.contains(name)
                         || (class.methods.iter()).any(|m| !m.constructor && m.name == name);
                 }
@@ -424,7 +431,7 @@ fn member<'a>(
             for (at, base) in class.bases.iter().enumerate() {
                 let found = definitions(types, projects, project, &qualified(owner, base));
                 outside |= found.is_empty() && class.extends.contains(&at);
-                next.extend(found);
+                next.extend(found.into_iter().filter(|base| inherits(class, base.2)));
             }
         }
         if let Some((written, targets, shared, view)) = typed {
@@ -459,7 +466,10 @@ fn base_nests(
         }
         for base in &class.bases {
             for found in definitions(types, projects, project, &qualified(owner, base)) {
-                if found.2.hidden.contains(name) {
+                if !inherits(class, found.2) {
+                    continue;
+                }
+                if found.2.nested.contains(name) {
                     return true;
                 }
                 todo.push(found);
@@ -487,6 +497,9 @@ fn derives(types: &Classes, projects: &Projects, from: &Definition, to: &Definit
         }
         for base in &class.bases {
             for found in definitions(types, projects, project, &qualified(owner, base)) {
+                if !inherits(class, found.2) {
+                    continue;
+                }
                 if (found.0, found.1) == (to.project, to.owner) {
                     return true;
                 }
@@ -1112,7 +1125,7 @@ impl Graph {
         let mut guess = guess.or_else(|| {
             target
                 .contains('|')
-                .then(|| format!("several types match {written}"))
+                .then(|| format!("several types match {}", readable(written)))
         });
         let direct = |target: &str| matching_any(seen, d, call, target, &call.name);
         if let Some(cache) = cache
@@ -1163,7 +1176,7 @@ impl Graph {
                         && call.name == "ShowDialog"
                         && call.arity <= 1
                         && matches!(base.as_str(), "Form" | "System.Windows.Forms.Form");
-                    next.extend(found);
+                    next.extend(found.into_iter().filter(|base| inherits(class, base.2)));
                 }
                 if next.is_empty() && dialog {
                     let target = display(d.project, &format!("{}.ShowDialog", call.receiver));
@@ -1220,7 +1233,11 @@ impl Graph {
             && options.iter().all(|t| t.method.static_constructor)
             && closed_constructor(seen, d, call)
         {
-            let reason = format!("No matching definition for {written}.{}", call.name);
+            let reason = format!(
+                "No matching definition for {}.{}",
+                readable(written),
+                call.name
+            );
             self.stop(d.id, &call.site, &reason);
             for target in options.iter().filter(|t| t.id != d.id) {
                 self.link(
@@ -1379,7 +1396,7 @@ impl Graph {
                 self.stop(
                     d.id,
                     &call.site,
-                    &format!("No matching definition for {ty}.{}", call.name),
+                    &format!("No matching definition for {}.{}", readable(ty), call.name),
                 );
             }
             return;

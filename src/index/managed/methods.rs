@@ -25,6 +25,8 @@ fn simple(owner: &str, class: &Class) -> bool {
     // the text or producing a different lookup key by stripping the comment.
     let unsafe_key = |s: &str| s.contains(['/', '"', '\'', '#']);
     if unsafe_key(owner)
+        // Its identity names the file, which these summaries do not.
+        || class.file_local
         || class.contract
         || class.channel.is_some()
         || !class.bases.is_empty()
@@ -88,6 +90,8 @@ fn same_members(left: &Class, right: &Class) -> bool {
         && left.private == right.private
         && left.events == right.events
         && left.hidden == right.hidden
+        && left.nested == right.nested
+        && left.interface == right.interface
         && left.usings == right.usings
 }
 

@@ -33,6 +33,10 @@ struct Declaration {
     hidden: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     file_local: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    nested: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    interface: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +100,8 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     events: named(&class.events),
                     hidden: class.hidden.clone(),
                     file_local: class.file_local,
+                    nested: class.nested.clone(),
+                    interface: class.interface,
                 },
             )
         })
@@ -144,6 +150,8 @@ pub(super) fn decode(bytes: &[u8], scopes: &Scopes) -> serde_json::Result<Types>
                     events: class.events,
                     hidden: class.hidden,
                     file_local: class.file_local,
+                    nested: class.nested,
+                    interface: class.interface,
                     usings: scopes.get(at).to_vec(),
                     ..Class::default()
                 },

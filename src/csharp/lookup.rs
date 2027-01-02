@@ -249,9 +249,9 @@ impl Declarations {
 
     // Write each looked-up name of one file's declarations in full.
     pub fn resolve(&self, projects: &Projects, project: &str, types: &mut Types) {
-        let file_types: BTreeSet<_> = (types.iter())
+        let file_types: BTreeMap<_, _> = (types.keys().zip(types.values()))
             .filter(|(_, class)| class.file_local)
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| (super::plain(name).to_owned(), name.clone()))
             .collect();
         for (owner, class) in types {
             let view = View {
@@ -261,6 +261,8 @@ impl Declarations {
                 namespace: namespace_of(owner),
                 usings: &class.usings,
                 hidden: &class.hidden,
+                nested: &class.nested,
+                generics: &[],
                 file_types: &file_types,
                 any_access: false,
             };
@@ -279,6 +281,11 @@ impl Declarations {
                 class.channel = Some(full);
             }
             for call in class.methods.iter_mut().flat_map(|m| &mut m.calls) {
+                let generics = call.generics.clone();
+                let view = View {
+                    generics: &generics,
+                    ..view
+                };
                 call.target = call.local_type.as_deref().and_then(|ty| view.resolve(ty));
                 if call.construction && call.target.is_none() {
                     let any = View {
@@ -317,17 +324,20 @@ struct View<'a> {
     project: &'a str,
     namespace: &'a str,
     usings: &'a [Using],
-    // Nested types and type parameters.
+    // Type parameters of the class, its nested types, and the type parameters
+    // in scope at a call.
     hidden: &'a BTreeSet<String>,
-    // The `file` types of the file that writes the name.
-    file_types: &'a BTreeSet<String>,
+    nested: &'a BTreeSet<String>,
+    generics: &'a [String],
+    // The `file` types of the file that writes the name, with their identity.
+    file_types: &'a BTreeMap<String, String>,
     // Take the internal types of referenced projects as visible.
     any_access: bool,
 }
 
 impl View<'_> {
     fn has_type(&self, name: &str) -> bool {
-        self.file_types.contains(name)
+        self.file_types.contains_key(name)
             || self.declared.types.get(name).is_some_and(|to| {
                 let shows = |(to, &public): (&String, &bool)| {
                     self.projects
@@ -369,6 +379,8 @@ impl View<'_> {
     // that the written name stands for itself.
     fn resolve(&self, written: &str) -> Option<String> {
         let mark = |full: String| {
+            // A `file` type of this file has an identity of its own.
+            let full = self.file_types.get(&full).cloned().unwrap_or(full);
             if full.contains('.') {
                 full
             } else {
@@ -389,7 +401,10 @@ impl View<'_> {
             return (!self.is_member(&full)).then(|| mark(full));
         }
         let (first, rest) = name.split_once('.').unwrap_or((&name, ""));
-        if self.hidden.contains(first) {
+        if self.hidden.contains(first)
+            || self.nested.contains(first)
+            || self.generics.iter().any(|name| name == first)
+        {
             return Some(format!("?{name}"));
         }
         for (depth, level) in levels(self.namespace).into_iter().enumerate().rev() {
