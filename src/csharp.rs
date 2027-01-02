@@ -63,6 +63,15 @@ pub(crate) struct Class {
     // class, unless it is named like an interface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<usize>,
+    // The class's type parameters in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    // The type arguments that each of `bases` was written with, where any was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_args: Vec<Vec<String>>,
+    // A `delegate` declaration, whose members C# can call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate: bool,
     // The directives that this file's declaration can see.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usings: Vec<Using>,
@@ -74,9 +83,24 @@ pub(crate) struct Class {
 // Parts a `file` type's name from the file that makes it a type of its own.
 const LOCAL: char = '#';
 
+// Keeps apart the parts of one class that one file declares under other
+// directives, as `Name~2`, until their names are looked up.
+pub(crate) const PART: char = '~';
+
 // The name that the sources write.
 pub(crate) fn plain(name: &str) -> &str {
-    name.split_once(LOCAL).map_or(name, |(written, _)| written)
+    name.split([LOCAL, PART]).next().unwrap_or(name)
+}
+
+// The identity that the parts of one class share.
+pub(crate) fn whole(name: &str) -> Cow<'_, str> {
+    let Some((first, rest)) = name.split_once(PART) else {
+        return Cow::Borrowed(name);
+    };
+    match rest.find(LOCAL) {
+        Some(at) => Cow::Owned(format!("{first}{}", &rest[at..])),
+        None => Cow::Borrowed(first),
+    }
 }
 
 // Two files can each declare a `file` type of one name, also beside an ordinary
@@ -107,7 +131,7 @@ pub(crate) fn base_name(base: &str) -> &str {
     let name = base.split('<').next().unwrap_or(base);
     let name = name.trim_start_matches("global::");
     let name = name.rsplit('.').next().unwrap_or(name);
-    name.split(['`', LOCAL]).next().unwrap_or(name)
+    name.split(['`', LOCAL, PART]).next().unwrap_or(name)
 }
 
 // A name as reports show it: `Box\`2` reads `Box<,>`.
@@ -286,7 +310,16 @@ impl Class {
         self.usings.extend(other.usings);
         let offset = self.bases.len();
         (self.extends).extend(other.extends.iter().map(|at| at + offset));
+        if !self.base_args.is_empty() || !other.base_args.is_empty() {
+            self.base_args.resize(offset, Vec::new());
+            other.base_args.resize(other.bases.len(), Vec::new());
+            self.base_args.extend(other.base_args);
+        }
         self.bases.extend(other.bases);
+        if self.type_params.is_empty() {
+            self.type_params = other.type_params;
+        }
+        self.delegate |= other.delegate;
         self.public |= other.public;
         self.file_local |= other.file_local;
         self.contract |= other.contract;
@@ -391,10 +424,27 @@ pub(crate) struct Method {
     pub is_static: bool,
     #[serde(default, skip_serializing_if = "Access::is_open")]
     pub access: Access,
+    // The interface of an explicit implementation, which only that type reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overrides: bool,
+    // How many of `params` a call may leave out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub optional: usize,
+    // It ends with a `params` array, which `params` does not list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
     #[serde(default)]
     pub effects: Vec<Effect>,
     pub operation: bool,
     pub calls: Vec<Call>,
+}
+
+pub(crate) fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -436,6 +486,12 @@ pub(crate) struct Call {
     // The receiver is written `this.X`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub this_member: bool,
+    // How many type arguments the called name was written with.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub type_args: usize,
+    // `local_type` is what a cast or `as` wrote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cast: bool,
     // The full names of `local_type`, and of the type and member that a static
     // receiver can mean. Both are looked up when a file's facts are merged.
     #[serde(skip)]
@@ -566,6 +622,63 @@ fn simple_name<'s>(node: Node<'_>, source: &'s str) -> &'s str {
     }
 }
 
+fn unwrapped(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        // A keyword such as `this` is not a named child.
+        let inner = (0..node.child_count())
+            .filter_map(|i| node.child(i))
+            .find(|n| !n.is_extra() && !matches!(n.kind(), "(" | ")"));
+        let Some(inner) = inner else { break };
+        node = inner;
+    }
+    node
+}
+
+// `a.B<int, string>()` writes two.
+fn type_arguments(name: Node<'_>) -> usize {
+    if name.kind() != "generic_name" {
+        return 0;
+    }
+    child(name, "type_argument_list")
+        .map_or(0, |list| children(list).filter(|n| !n.is_extra()).count())
+}
+
+// The type arguments that end a written name: `A.Repo<int,List<T>>` has two.
+fn base_arguments(name: &str) -> Vec<String> {
+    let Some(inner) = name.strip_suffix('>') else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let (mut depth, mut end) = (0usize, inner.len());
+    for (at, c) in inner.char_indices().rev() {
+        match c {
+            '>' | ')' | ']' => depth += 1,
+            '<' | ',' if depth == 0 => {
+                found.push(inner[at + 1..end].to_owned());
+                end = at;
+                if c == '<' {
+                    found.reverse();
+                    return found;
+                }
+            }
+            '<' | '(' | '[' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+// `(T)x` and `x as T` have the written type `T`.
+fn cast_type<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
+    let key = match node.kind() {
+        "cast_expression" => "type",
+        "as_expression" => "right",
+        _ => return None,
+    };
+    let ty = field(node, key, source).trim_end_matches('?').trim_end();
+    (!ty.is_empty()).then_some(ty)
+}
+
 fn conditional_access(mut node: Node<'_>) -> Option<Node<'_>> {
     while node.kind() != "conditional_access_expression" {
         node = node.parent()?;
@@ -665,6 +778,8 @@ struct Callee<'s, 't> {
     local_type: Option<String>,
     name: &'s str,
     target: Option<Node<'t>>,
+    type_args: usize,
+    cast: bool,
 }
 
 struct Body<'s, 'c> {
@@ -676,8 +791,8 @@ struct Body<'s, 'c> {
     calls: Vec<Call>,
     effects: Vec<Effect>,
     local_functions: BTreeSet<String>,
-    // Every name that the whole member declares, in any scope.
-    declared: &'c BTreeSet<String>,
+    // The names that the scopes around the walked node declare.
+    visible: Vec<String>,
     // The type parameters in scope.
     generics: Vec<String>,
     // Inside any lambda or local function.
@@ -752,6 +867,11 @@ impl Body<'_, '_> {
                 return self.class.fields.get(text(node, src)).cloned();
             }
             "object_creation_expression" | "cast_expression" => field(node, "type", src),
+            "as_expression" => field(node, "right", src),
+            "parenthesized_expression" => {
+                let inner = unwrapped(node);
+                return (inner != node).then(|| self.type_of(inner)).flatten();
+            }
             "string_literal" | "verbatim_string_literal" | "raw_string_literal" => "string",
             "character_literal" => "char",
             "boolean_literal" => "bool",
@@ -896,13 +1016,14 @@ impl Body<'_, '_> {
             calls: Vec::new(),
             effects: Vec::new(),
             local_functions: self.local_functions.clone(),
-            declared: self.declared,
+            visible: self.visible.clone(),
             generics: self.generics.clone(),
             nested: true,
             deferred: false,
         };
         walk.forget_all();
         walk.parameters(lambda);
+        declared_names(lambda, walk.source, &mut walk.visible);
         if let Some(body) = body_of(lambda) {
             walk.visit(body);
         }
@@ -917,6 +1038,11 @@ impl Body<'_, '_> {
             static_constructor: false,
             is_static: false,
             access: Access::Private,
+            explicit: None,
+            overrides: false,
+            optional: 0,
+            variadic: false,
+            type_params: Vec::new(),
             effects: walk.effects,
             operation: false,
             calls: walk.calls,
@@ -936,6 +1062,8 @@ impl Body<'_, '_> {
         };
         let mut target = None;
         let mut written = node;
+        let mut called_name = f;
+        let mut cast = false;
         let (receiver, local_type, name) = match f.kind() {
             _ if construction => {
                 if !matches!(f.kind(), "identifier" | "qualified_name") {
@@ -960,10 +1088,15 @@ impl Body<'_, '_> {
                 let (Some(value), Some(called)) = (value, f.child_by_field_name("name")) else {
                     return;
                 };
+                called_name = called;
+                let value = unwrapped(value);
                 target = Some(value);
                 let receiver = text(value, src);
                 let bare = receiver.strip_prefix("this.").unwrap_or(receiver);
-                let ty = if receiver == bare && value.kind() == "identifier" {
+                let ty = if let Some(written) = cast_type(value, src) {
+                    cast = true;
+                    Some(written.to_owned())
+                } else if receiver == bare && value.kind() == "identifier" {
                     self.locals
                         .get(bare)
                         .map(|local| local.ty.clone().unwrap_or_default())
@@ -994,6 +1127,8 @@ impl Body<'_, '_> {
                 local_type,
                 name,
                 target,
+                type_args: type_arguments(called_name),
+                cast,
             },
             arguments,
         );
@@ -1020,6 +1155,8 @@ impl Body<'_, '_> {
             hidden: false,
             generics: Vec::new(),
             this_member: false,
+            type_args: 0,
+            cast: false,
             target: None,
             static_type: None,
             hidden_target: None,
@@ -1050,6 +1187,8 @@ impl Body<'_, '_> {
                 local_type: None,
                 name,
                 target: None,
+                type_args: 0,
+                cast: false,
             },
             arguments,
         );
@@ -1064,6 +1203,8 @@ impl Body<'_, '_> {
             local_type,
             name,
             target,
+            type_args,
+            cast,
         } = callee;
         let src = self.source;
         let site = Site::new(self.file, node.start_position().row + 1);
@@ -1124,7 +1265,7 @@ impl Body<'_, '_> {
             && receiver_label
                 .split(['.', '<'])
                 .next()
-                .is_some_and(|first| self.declared.contains(first));
+                .is_some_and(|first| self.visible.iter().any(|name| name == first));
         self.calls.push(Call {
             context: self.context(node, expression),
             construction,
@@ -1160,6 +1301,8 @@ impl Body<'_, '_> {
             hidden,
             generics: self.generics.clone(),
             this_member,
+            type_args,
+            cast,
             target: None,
             static_type: None,
             hidden_target: None,
@@ -1199,6 +1342,20 @@ impl Body<'_, '_> {
     }
 
     fn visit(&mut self, node: Node<'_>) {
+        if !scope(node.kind()) {
+            return self.walk(node);
+        }
+        let outer = self.visible.len();
+        let locals: Vec<_> = self.locals.keys().cloned().collect();
+        declared_names(node, self.source, &mut self.visible);
+        self.walk(node);
+        self.visible.truncate(outer);
+        // A local does not outlive its scope, where a field can have its name.
+        self.locals
+            .retain(|name, _| locals.binary_search(name).is_ok());
+    }
+
+    fn walk(&mut self, node: Node<'_>) {
         let file = self.file;
         let src = self.source;
         let site = || Site::new(file, node.start_position().row + 1);
@@ -1381,17 +1538,37 @@ impl Body<'_, '_> {
     }
 }
 
-// Names that can hide a type or a member inside one method or constructor.
-fn declared_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+// A node whose variables only its own code sees.
+fn scope(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "switch_body"
+            | "for_statement"
+            | "foreach_statement"
+            | "while_statement"
+            | "using_statement"
+            | "fixed_statement"
+            | "catch_clause"
+            | "lambda_expression"
+            | "anonymous_method_expression"
+            | "local_function_statement"
+            | "query_expression"
+            | "switch_expression_arm"
+    )
+}
+
+// The names that one scope declares, which hide a type or a property in it.
+fn declared_names(node: Node<'_>, source: &str, names: &mut Vec<String>) {
     match node.kind() {
         "implicit_parameter" => {
-            names.insert(text(node, source).into());
+            names.push(text(node, source).into());
         }
         "foreach_statement" => {
             if let Some(left) = node.child_by_field_name("left")
                 && left.kind() == "identifier"
             {
-                names.insert(text(left, source).into());
+                names.push(text(left, source).into());
             }
         }
         "parameter"
@@ -1409,13 +1586,13 @@ fn declared_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
         | "query_expression" => {
             for name in node.children_by_field_name("name", &mut node.walk()) {
                 if name.kind() == "identifier" {
-                    names.insert(text(name, source).into());
+                    names.push(text(name, source).into());
                 }
             }
         }
         _ => {}
     }
-    for part in children(node) {
+    for part in children(node).filter(|part| !scope(part.kind())) {
         declared_names(part, source, names);
     }
 }
@@ -1495,7 +1672,7 @@ fn members(node: Node<'_>, body: Node<'_>, source: &str, class: &mut Class) {
                     found.push(name);
                 }
             }
-            "event_declaration" => {
+            "event_declaration" if child(member, "explicit_interface_specifier").is_none() => {
                 class.events.insert(field(member, "name", source).into());
                 found.push(field(member, "name", source));
             }
@@ -1542,6 +1719,7 @@ fn read_class(
     class.public |= modified(node, "public", source);
     let file_local = modified(node, "file", source);
     class.file_local |= file_local;
+    class.type_params = type_parameters(node, source);
     if let Some(list) = child(node, "base_list") {
         // A primary constructor gives the base class its arguments here.
         let entries = children(list).filter(|n| n.kind() != "argument_list" && !n.is_extra());
@@ -1554,6 +1732,11 @@ fn read_class(
                 && ty.rsplit('.').next() == Some("ClientBase")
             {
                 class.channel = arg.strip_suffix('>').map(str::to_owned);
+            }
+            let arguments = base_arguments(&name);
+            if !arguments.is_empty() || !class.base_args.is_empty() {
+                class.base_args.resize(class.bases.len(), Vec::new());
+                class.base_args.push(arguments);
             }
             class.bases.push(name);
         }
@@ -1578,8 +1761,14 @@ fn read_class(
         let mut locals = BTreeMap::new();
         let mut params = Vec::new();
         let mut param_names = Vec::new();
+        let mut optional = 0;
+        let mut variadic = false;
         if let Some(list) = member.child_by_field_name("parameters") {
+            variadic = list
+                .children(&mut list.walk())
+                .any(|part| part.kind() == "params");
             for p in children(list).filter(|p| p.kind() == "parameter") {
+                optional += usize::from(p.children(&mut p.walk()).any(|part| part.kind() == "="));
                 let ty = field(p, "type", source);
                 locals.insert(
                     field(p, "name", source).into(),
@@ -1595,8 +1784,8 @@ fn read_class(
                 param_names.push(field(p, "name", source).into());
             }
         }
-        let mut declared = BTreeSet::new();
-        declared_names(member, source, &mut declared);
+        let mut visible = Vec::new();
+        declared_names(member, source, &mut visible);
         let mut walk = Body {
             file,
             source,
@@ -1606,7 +1795,7 @@ fn read_class(
             calls: Vec::new(),
             effects: Vec::new(),
             local_functions: BTreeSet::new(),
-            declared: &declared,
+            visible,
             generics: type_parameters(member, source),
             nested: false,
             deferred: false,
@@ -1657,6 +1846,12 @@ fn read_class(
                 constructor: !method,
                 is_static: method && modifiers.contains(&"static"),
                 access,
+                explicit: child(member, "explicit_interface_specifier")
+                    .map(|name| text(name, source).trim_end_matches('.').trim().to_owned()),
+                overrides: has("override"),
+                optional,
+                variadic,
+                type_params: type_parameters(member, source),
                 effects: walk.effects,
                 inheritable: method
                     && !modifiers.contains(&"static")
@@ -1739,12 +1934,15 @@ fn declarations(
         };
         match decl.kind() {
             "class_declaration" | "interface_declaration" => {
-                let class = types.entry(qualified).or_default();
-                for using in &usings {
-                    if !class.usings.contains(using) {
-                        class.usings.push(using.clone());
-                    }
+                let mut key = qualified.clone();
+                let mut part = 1;
+                // A part that sees other directives reads its names by itself.
+                while types.get(&key).is_some_and(|class| class.usings != usings) {
+                    part += 1;
+                    key = format!("{qualified}{PART}{part}");
                 }
+                let class = types.entry(key).or_default();
+                class.usings.clone_from(&usings);
                 read_class(decl, file, source, blocks, class);
             }
             // Only their names take part in lookup.
@@ -1755,6 +1953,7 @@ fn declarations(
                 let class = types.entry(qualified).or_default();
                 class.public |= modified(decl, "public", source);
                 class.file_local |= modified(decl, "file", source);
+                class.delegate |= decl.kind() == "delegate_declaration";
             }
             "namespace_declaration" => {
                 if let Some(body) = decl.child_by_field_name("body") {

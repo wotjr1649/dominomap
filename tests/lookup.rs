@@ -1548,3 +1548,164 @@ fn a_file_type_is_its_own_type() {
     write(dir.path(), "Moved.cs", &first);
     check();
 }
+
+#[test]
+fn each_part_of_one_file_keeps_its_own_directives() {
+    let data = "namespace Data.First { public class Repo { public static void Clear() { } } }
+        namespace Data.Second { public class Repo { public static void Clear() { } } }";
+    let form = r#"
+namespace Acme.Ui {
+    using Repo = Data.First.Repo;
+    partial class OrderForm {
+        void Init() { this.btn.Text = "Go"; this.btn.Click += Go_Click; }
+        void Go_Click(object sender, EventArgs e) { Repo.Clear(); this.Other(); }
+    }
+}
+namespace Acme.Ui {
+    using Repo = Data.Second.Repo;
+    partial class OrderForm {
+        Repo store;
+        void Other() { Repo.Clear(); }
+    }
+}
+"#;
+    let dir = sources(&[("Form.cs", form), ("Data.cs", data)]);
+    let check = |second: &str| {
+        let out = trace(dir.path());
+        let first = "Data.First.Repo.Clear";
+        assert_eq!(links(&out, FROM, first), ["confirmed"], "{out}");
+        let other = "Acme.Ui.OrderForm.Other";
+        assert_eq!(links(&out, other, second), ["confirmed"], "{out}");
+        assert_eq!(
+            links(&out, other, first).len(),
+            usize::from(second == first),
+            "{out}"
+        );
+    };
+    check("Data.Second.Repo.Clear");
+    let same = form.replace(
+        "using Repo = Data.Second.Repo;",
+        "using Repo = Data.First.Repo;",
+    );
+    write(dir.path(), "Form.cs", &same);
+    check("Data.First.Repo.Clear");
+    write(dir.path(), "Form.cs", form);
+    check("Data.Second.Repo.Clear");
+}
+
+#[test]
+fn own_project_first_applies_only_to_one_full_name() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    projects(root, &[("App", &["Lib"]), ("Lib", &[])]);
+    let repo = |namespace: &str| {
+        format!(
+            "namespace {namespace} {{ public class Repo {{
+                public static void Clear() {{ }} public void Save() {{ }} }} }}"
+        )
+    };
+    write(root, "App/Near.cs", &repo("Acme.Near"));
+    write(root, "Lib/Far.cs", &repo("Acme.Far"));
+    let form = form(
+        "using Acme.Near; using Acme.Far;",
+        "Acme.Ui",
+        "Repo store;",
+        "store.Save(); Repo.Clear();",
+    );
+    write(root, "App/Form.cs", &form);
+    let out = trace(root);
+    let from = at("App", FROM);
+    for member in ["Save", "Clear"] {
+        for to in [
+            at("App", &format!("Acme.Near.Repo.{member}")),
+            at("Lib", &format!("Acme.Far.Repo.{member}")),
+        ] {
+            assert_eq!(links(&out, &from, &to), ["inferred"], "{to}: {out}");
+        }
+    }
+}
+
+#[test]
+fn a_name_hides_a_type_only_in_its_own_scope() {
+    let data = "namespace Data { public class Repo { public static void Clear() { } } }";
+    // Each body compiles, and its last call names the type.
+    let visible = [
+        "Action<int> a = Repo => Repo.ToString(); Repo.Clear();",
+        "Action a = () => { int Repo = 1; }; Repo.Clear();",
+        "void F(int Repo) { } F(1); Repo.Clear();",
+        "void F() { var Repo = 1; } F(); Repo.Clear();",
+        "try { } catch (Exception Repo) { } Repo.Clear();",
+        "{ var Repo = 1; } Repo.Clear();",
+        "Repo.Clear(); { var Repo = 1; }",
+        "if (true) { var Repo = 1; } Repo.Clear();",
+        "foreach (var Repo in items) { } Repo.Clear();",
+        "for (int Repo = 0; Repo < 1; Repo++) { } Repo.Clear();",
+        "using (var Repo = Open()) { } Repo.Clear();",
+        "var q = from Repo in items select Repo; Repo.Clear();",
+        "switch (1) { case 1: var Repo = 1; break; } Repo.Clear();",
+        "while (next is int Repo) { } Repo.Clear();",
+        "Func<object, bool> f = x => x is int Repo; Repo.Clear();",
+    ];
+    // Here the name is a variable where the call is written.
+    let hidden = [
+        "var Repo = Open(); Repo.Clear();",
+        "Action<Other> a = Repo => Repo.Clear();",
+        "Action<Other> a = (Repo) => { Repo.Clear(); };",
+        "void F(Other Repo) { Repo.Clear(); }",
+        "try { } catch (Exception Repo) { Repo.Clear(); }",
+        "foreach (var Repo in items) { Repo.Clear(); }",
+        "if (next is Other Repo) { } Repo.Clear();",
+        "Read(out var Repo); Repo.Clear();",
+        "switch (1) { case 1: var Repo = Open(); break; case 2: Repo.Clear(); break; }",
+        "var q = from Repo in items select Repo.Clear();",
+        "{ var Repo = Open(); { Repo.Clear(); } }",
+    ];
+    let mut members = String::new();
+    let mut calls = String::new();
+    for (i, body) in visible.iter().chain(&hidden).enumerate() {
+        members += &format!("void M{i}() {{ {body} }}\n");
+        calls += &format!("M{i}(); ");
+    }
+    let form = form("using Data;", "Acme.Ui", &members, &calls);
+    let dir = sources(&[("Form.cs", &form), ("Data.cs", data)]);
+    let out = trace(dir.path());
+    for i in 0..visible.len() + hidden.len() {
+        let from = format!("Acme.Ui.OrderForm.M{i}");
+        let found = links(&out, &from, "Data.Repo.Clear");
+        let typed = i < visible.len();
+        assert_eq!(!found.is_empty(), typed, "{i}: {out}");
+    }
+}
+
+#[test]
+fn a_local_does_not_outlive_its_scope_where_a_field_has_its_name() {
+    let other = "namespace Acme.Data { class Depot { public void Save() { } } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "OrderStore store;",
+        "using (var store = new Depot()) { store.Save(); } store.Save();",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Store.cs", STORE), ("Depot.cs", other)]);
+    let out = trace(dir.path());
+    assert_confirmed(&out, SAVE, 1);
+    assert_confirmed(&out, "Acme.Data.Depot.Save", 1);
+}
+
+#[test]
+fn an_explicit_implementation_hides_no_type() {
+    let data = "namespace Data { public class Repo { public static void Clear() { } } }";
+    let form = r#"using Data;
+namespace Acme.Ui {
+    class OrderForm : IActions {
+        void Init() { this.btn.Text = "Go"; this.btn.Click += Go_Click; }
+        void Go_Click(object sender, EventArgs e) { Repo.Clear(); }
+        void IActions.Repo() { }
+        event EventHandler IActions.Data { add { } remove { } }
+    }
+}
+"#;
+    let dir = sources(&[("Form.cs", form), ("Data.cs", data)]);
+    let out = trace(dir.path());
+    assert_confirmed(&out, "Data.Repo.Clear", 1);
+}

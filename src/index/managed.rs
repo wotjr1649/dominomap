@@ -47,7 +47,7 @@ struct Names {
     // The file declares `InternalsVisibleTo`. Rows of an older reader lack this
     // name, which sends the refresh to a full comparison before it reads any
     // other facts of theirs.
-    #[serde(rename = "f2")]
+    #[serde(rename = "f4")]
     friend: bool,
 }
 
@@ -61,18 +61,21 @@ fn names(types: &csharp::Types) -> Names {
     let mut open = Vec::new();
     let mut typed = Vec::new();
     for (owner, class) in types {
+        let owner = csharp::plain(owner);
         // Only a partial class takes members from another file.
         if class.partial {
             let members = class.fields.keys().chain(class.properties.keys());
-            typed.extend(members.map(|member| (owner.clone(), member.clone())));
+            typed.extend(members.map(|member| (owner.to_owned(), member.clone())));
         }
         for call in class.methods.iter().flat_map(|m| &m.calls) {
-            if call.construction || receiver_type(owner, class, call).is_some() {
+            // A cast to a type outside the sources is reported only where a
+            // scanned method has the called name, as for an unknown receiver.
+            if call.construction || (receiver_type(owner, class, call).is_some() && !call.cast) {
                 continue;
             }
             let bare = !call.hidden && !call.receiver.contains('.');
             if class.partial && call.local_type.is_none() && bare {
-                open.push((owner.clone(), call.receiver.clone(), call.name.clone()));
+                open.push((owner.to_owned(), call.receiver.clone(), call.name.clone()));
             } else {
                 unknown.push(call.name.clone());
             }
@@ -513,9 +516,10 @@ pub(super) fn update(
             let types = csharp::localize(path, types);
             if !dirty[i] {
                 for project in &owners {
+                    let names = types.keys().map(|name| csharp::whole(name).into_owned());
                     changed
                         .read_only
-                        .extend(types.keys().map(|name| (project.clone(), name.clone())));
+                        .extend(names.map(|name| (project.clone(), name)));
                 }
             }
             merge_types(&mut classes, path, &owners, types, &declared, &seeing);

@@ -24,6 +24,9 @@ pub(super) struct Links {
     pub(super) public: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) file_local: bool,
+    // What kind of type it is decides whether a member of it hides a method.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delegate: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     receivers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -78,9 +81,10 @@ pub(super) fn summarize(types: &csharp::Types) -> (Scopes, Vec<Links>) {
                 .map(|base| csharp::base_type(base))
                 .collect();
             Links {
-                name: owner.clone(),
+                name: csharp::plain(owner).to_owned(),
                 public: class.public,
                 file_local: class.file_local,
+                delegate: class.delegate,
                 receivers,
                 bases: distinct(bases.iter().map(String::as_str)),
                 statics: reachable(true),
@@ -140,6 +144,8 @@ pub(super) fn plan(
     let mut dirty = changed.clone();
     let mut declarations: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     let mut sources = Vec::new();
+    // Files whose types can have become another kind, or stopped being seen.
+    let mut reshaped = vec![false; files.len()];
     for (id, file) in files.iter().enumerate() {
         let earlier = file.earlier.as_ref().unwrap_or(&file.owners);
         let prior_hash = previous.get(file.path);
@@ -148,6 +154,12 @@ pub(super) fn plan(
             (&file.owners, file.hash),
             (earlier, prior_hash.unwrap_or(file.hash)),
         ];
+        let kinds = |hash: &Vec<u8>| {
+            let links = summaries[hash].links.iter();
+            links.map(|class| (&class.name, class.delegate))
+        };
+        reshaped[id] = earlier != &file.owners
+            || prior_hash.is_some_and(|prior| !kinds(prior).eq(kinds(file.hash)));
         for (owners, hash) in snapshots.into_iter().take(1 + usize::from(changed[id])) {
             let summary = &summaries[hash];
             for project in owners {
@@ -222,6 +234,12 @@ pub(super) fn plan(
         if !from_derived || !links[id].derived.is_empty() {
             links[id].exposes.push(to);
             links[to].exposers.push(id);
+        } else if !links[id].bases.is_empty() {
+            // Its member hides a base method or not by the kind of its type.
+            links[id].exposes.push(to);
+            if reshaped[to] {
+                links[to].exposers.push(id);
+            }
         }
     }
 
