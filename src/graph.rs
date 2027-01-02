@@ -381,29 +381,44 @@ fn compatible(call: &Call, method: &Method) -> bool {
                 || p == "object"
                 || !primitive(a)
                 || !primitive(p)
-                || matches!(
-                    (a, p),
-                    ("int", "long" | "float" | "double" | "decimal")
-                        | ("uint", "long" | "ulong" | "float" | "double" | "decimal")
-                        | ("long" | "ulong", "float" | "double" | "decimal")
-                        | (
-                            "char",
-                            "int" | "long" | "uint" | "ulong" | "float" | "double" | "decimal"
-                        )
-                        | ("float", "double")
-                )
+                || widens(a, p)
+                // An `int` constant converts where its value fits, which is
+                // not read.
+                || matches!((a, p), ("int", "uint" | "ulong"))
         })
 }
 
+// The implicit conversions between predefined types that any value takes.
+fn widens(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("int", "long" | "float" | "double" | "decimal")
+            | ("uint", "long" | "ulong" | "float" | "double" | "decimal")
+            | ("long" | "ulong", "float" | "double" | "decimal")
+            | (
+                "char",
+                "int" | "long" | "uint" | "ulong" | "float" | "double" | "decimal"
+            )
+            | ("float", "double")
+    )
+}
+
 // Whether C# certainly takes this method for these arguments, which the
-// reader knows only where every argument type settles it.
+// reader knows only where every argument type settles it. Nothing here infers
+// a method's type arguments, so a call has to write them.
 fn sure(call: &Call, method: &Method) -> bool {
-    (method.params.iter().zip(&call.arg_types)).all(|(param, arg)| {
-        let param = type_name(param);
-        arg.as_deref().map(type_name).is_some_and(|arg| {
-            arg == param || param == "object" || primitive(arg) && primitive(param)
+    (method.type_params.is_empty() || call.type_args > 0)
+        && (method.params.iter().zip(&call.arg_types)).all(|(param, arg)| {
+            let param = type_name(param);
+            arg.as_deref()
+                .map(type_name)
+                .is_some_and(|arg| arg == param || param == "object" || widens(arg, param))
         })
-    }) && compatible(call, method)
+}
+
+// Whether a call can mean a method of this many type parameters.
+fn takes_type_arguments(call: &Call, method: &Method) -> bool {
+    call.type_args == 0 || method.type_params.len() == call.type_args
 }
 
 // Whether a method takes this many arguments only by leaving some out, or by
@@ -415,15 +430,67 @@ fn takes_by_omission(call: &Call, method: &Method) -> bool {
         && (call.arity < listed || method.variadic)
 }
 
+// What the type parameters of a base stand for where a derived class names it,
+// as (type, open). An open type is a type parameter that nothing replaced.
+type Bound<'a> = HashMap<&'a str, (String, bool)>;
+
+// A written type without its namespace and type arguments.
+fn bound_type(ty: &str, class: &Class, bound: &Bound) -> (String, bool) {
+    let core = ty.trim_end_matches(['[', ']', ',', '?']);
+    let (name, suffix) = (base_name(type_name(core)), &ty[core.len()..]);
+    match bound.get(name) {
+        Some((found, open)) => (format!("{found}{suffix}"), *open),
+        None => {
+            let open = class.type_params.iter().any(|own| own == name);
+            (format!("{name}{suffix}"), open)
+        }
+    }
+}
+
+// What C# compares to tell whether one method hides or overrides another.
+struct Shape {
+    params: Vec<(String, bool)>,
+    type_params: usize,
+}
+
+fn shape(found: &Definition, bounds: &HashMap<(&str, &str), Bound>) -> Shape {
+    let empty = Bound::new();
+    let bound = bounds.get(&(found.project, found.owner)).unwrap_or(&empty);
+    // A method's own type parameters match by position.
+    let mut own = bound.clone();
+    for (at, name) in found.method.type_params.iter().enumerate() {
+        own.insert(name, (format!("!{at}"), false));
+    }
+    Shape {
+        params: (found.method.params.iter())
+            .map(|ty| bound_type(ty, found.class, &own))
+            .collect(),
+        type_params: found.method.type_params.len(),
+    }
+}
+
+#[derive(PartialEq)]
+enum Cover {
+    No,
+    May,
+    Yes,
+}
+
 // Whether a nearer method hides or overrides a farther one of the same name.
-// Types are compared as written, without their namespaces and type arguments,
-// and a type parameter of the farther class stands for any type.
-fn covers(near: &Method, far: &Definition) -> bool {
-    near.params.len() == far.method.params.len()
-        && (near.params.iter().zip(&far.method.params)).all(|(near, param)| {
-            let param = base_name(type_name(param));
-            far.class.hidden.contains(param) || base_name(type_name(near)) == param
-        })
+fn covers(near: &Shape, far: &Shape) -> Cover {
+    if near.type_params != far.type_params || near.params.len() != far.params.len() {
+        return Cover::No;
+    }
+    let mut found = Cover::Yes;
+    for ((near, open), (far, other)) in near.params.iter().zip(&far.params) {
+        if near != far {
+            if !open && !other {
+                return Cover::No;
+            }
+            found = Cover::May;
+        }
+    }
+    found
 }
 
 enum Hiding {
@@ -434,7 +501,13 @@ enum Hiding {
 
 // A nearer member of the name that holds a delegate is invoked instead of a
 // method farther away. C# passes over members that cannot be invoked.
-fn hiding(class: &Class, name: &str, inside: bool) -> Hiding {
+fn hiding(
+    types: &ByName,
+    projects: &Projects,
+    (project, owner, class): Type,
+    name: &str,
+    inside: bool,
+) -> Hiding {
     if !inside && class.private.contains(name) {
         return Hiding::No;
     }
@@ -444,16 +517,32 @@ fn hiding(class: &Class, name: &str, inside: bool) -> Hiding {
     let Some(ty) = (class.fields.get(name)).or_else(|| class.properties.get(name)) else {
         return Hiding::No;
     };
-    match base_name(ty.trim_end_matches('?')) {
+    let ty = type_name(ty.trim_end_matches('?'));
+    if ty == "dynamic" {
+        return Hiding::May;
+    }
+    // Neither these nor a type parameter can be invoked.
+    if ty.ends_with(']')
+        || ty.starts_with('(')
+        || primitive(ty)
+        || matches!(ty, "byte" | "sbyte" | "short" | "ushort" | "nint" | "nuint")
+        || class.type_params.iter().any(|own| own == ty)
+    {
+        return Hiding::No;
+    }
+    let target = (class.members.get(name).cloned()).unwrap_or_else(|| qualified(owner, ty));
+    let found = all_definitions(types, projects, project, &target);
+    if !found.is_empty() {
+        return match found.iter().filter(|class| class.2.delegate).count() {
+            0 => Hiding::No,
+            delegates if delegates == found.len() => Hiding::All,
+            _ => Hiding::May,
+        };
+    }
+    // A type outside the sources can be a delegate by any name.
+    match base_name(&target) {
         "Action" | "Func" => Hiding::All,
-        "dynamic" => Hiding::May,
-        other => match ["Handler", "Callback", "Delegate"]
-            .iter()
-            .any(|end| other.ends_with(end))
-        {
-            true => Hiding::May,
-            false => Hiding::No,
-        },
+        _ => Hiding::May,
     }
 }
 
@@ -693,6 +782,7 @@ fn matching<'a>(
                 && other.method.explicit.is_none()
                 && (!proxy || (other.class.contract && other.method.operation))
                 && other.method.params.len() == call.arity
+                && takes_type_arguments(call, other.method)
                 && !(chained && other.id == d.id)
                 && accessible(seen.types, seen.projects, d, other)
         })
@@ -745,6 +835,7 @@ struct Lookup<'a> {
     inside: Option<&'a str>,
     method: &'a str,
     arity: usize,
+    type_args: usize,
     arguments: &'a [Option<String>],
 }
 
@@ -849,6 +940,7 @@ fn reach<'a>(
                             && m.method.explicit.is_none()
                             && (!static_only || m.method.is_static)
                             && (!proxy || (m.class.contract && m.method.operation))
+                            && takes_type_arguments(call, m.method)
                             && accessible(types, projects, d, m)
                     })
             })
@@ -861,9 +953,13 @@ fn reach<'a>(
     here.retain(|m| !from_base && (!static_only || m.method.is_static));
     let mut picked: Vec<&Definition> = Vec::new();
     // Overrides, which run in place of a method that a farther class declares.
-    let mut waiting: Vec<&'a Definition<'a>> = Vec::new();
+    let mut waiting: Vec<(&'a Definition<'a>, Shape)> = Vec::new();
     // Nearer methods, which hide the ones that they cover.
-    let mut nearer: Vec<&Method> = Vec::new();
+    let mut nearer: Vec<Shape> = Vec::new();
+    // What the base lists on the way give the type parameters of each class.
+    let mut bounds: HashMap<(&str, &str), Bound> = HashMap::new();
+    // A nearer method may hide a picked one, depending on a type argument.
+    let mut hidden = false;
     // Nearer methods that could take the call with other parameters.
     let mut omitting: Vec<&Definition> = Vec::new();
     let mut visited = HashSet::new();
@@ -878,20 +974,27 @@ fn reach<'a>(
             here.into_iter().partition(|m| m.method.overrides);
         incompatible |= (plain.iter().chain(&overriding)).any(|m| !compatible(call, m.method));
         for m in overriding {
-            if compatible(call, m.method) && !waiting.iter().any(|w| covers(w.method, m)) {
-                waiting.push(m);
+            let seen = shape(m, &bounds);
+            if compatible(call, m.method)
+                && !waiting.iter().any(|(_, w)| covers(w, &seen) != Cover::No)
+            {
+                waiting.push((m, seen));
             }
         }
-        let mut found: Vec<_> = (plain.iter().copied())
-            .filter(|m| compatible(call, m.method) && !nearer.iter().any(|n| covers(n, m)))
-            .collect();
-        nearer.extend(plain.iter().map(|m| m.method));
-        // The nearest override of a method runs in its place.
-        for m in &mut found {
-            if let Some(at) = waiting.iter().position(|w| covers(w.method, m)) {
-                *m = waiting.remove(at);
+        let shapes: Vec<_> = plain.iter().map(|m| shape(m, &bounds)).collect();
+        let mut found = Vec::new();
+        for (m, seen) in plain.iter().copied().zip(&shapes) {
+            if !compatible(call, m.method) || nearer.iter().any(|n| covers(n, seen) == Cover::Yes) {
+                continue;
             }
+            hidden |= nearer.iter().any(|n| covers(n, seen) == Cover::May);
+            // The nearest override of a method runs in its place.
+            let replaced = waiting
+                .iter()
+                .position(|(_, w)| covers(w, seen) != Cover::No);
+            found.push(replaced.map_or(m, |at| waiting.remove(at).0));
         }
+        nearer.extend(shapes);
         if !found.is_empty() {
             mixed |= !picked.is_empty();
             omitted |= !omitting.is_empty();
@@ -913,7 +1016,13 @@ fn reach<'a>(
                 continue;
             }
             personal |= class.private.contains(name);
-            match hiding(class, name, (project, owner) == (d.project, d.owner)) {
+            // `base.` looks past the members of the current class.
+            let inside = (project, owner) == (d.project, d.owner);
+            let kind = match first && from_base {
+                true => Hiding::No,
+                false => hiding(types, projects, (project, owner, class), name, inside),
+            };
+            match kind {
                 Hiding::All => continue,
                 Hiding::May => member = true,
                 Hiding::No => {}
@@ -937,6 +1046,16 @@ fn reach<'a>(
                 several |= found.len() > 1;
                 for base in found {
                     let key = (base.0, base.1);
+                    if let Some(written) = class.base_args.get(at)
+                        && !written.is_empty()
+                    {
+                        let empty = Bound::new();
+                        let own = bounds.get(&(project, owner)).unwrap_or(&empty);
+                        let bound = (base.2.type_params.iter().zip(written))
+                            .map(|(param, ty)| (param.as_str(), bound_type(ty, class, own)))
+                            .collect();
+                        bounds.entry(key).or_insert(bound);
+                    }
                     if !class.interface {
                         several |= base_class.replace(key).is_some_and(|other| other != key);
                     }
@@ -956,7 +1075,8 @@ fn reach<'a>(
     }
     // An override also answers where no nearer method certainly does.
     if !certain && !waiting.is_empty() {
-        let chosen = Selection::rank(call, waiting).targets;
+        let overrides = waiting.into_iter().map(|(m, _)| m).collect();
+        let chosen = Selection::rank(call, overrides).targets;
         mixed |= !picked.is_empty() && !chosen.is_empty();
         picked.extend(chosen);
     }
@@ -973,6 +1093,8 @@ fn reach<'a>(
         ))
     } else if omitted {
         Some("a nearer method with optional or params parameters may take this call".into())
+    } else if hidden {
+        Some("a nearer method may hide this one through a type argument".into())
     } else {
         mixed.then(|| "a nearer method may take these arguments".into())
     };
@@ -1311,6 +1433,12 @@ impl Graph {
                         }
                         if !own(&call.receiver) && (is_adapter(written) || is_adapter(&target)) {
                             graph.dispatch(d, call, &commands);
+                        } else if call.cast
+                            && !scanned.contains(&call.name)
+                            && all_definitions(by_name, projects, project, &target).is_empty()
+                        {
+                            // As for an unknown receiver, no scanned method
+                            // answers to what this may call.
                         } else {
                             graph.call(seen, d, index, (written, target, None), cache);
                         }
@@ -1494,6 +1622,7 @@ impl Graph {
                 owner: target,
                 method: &call.name,
                 arity: call.arity,
+                type_args: call.type_args,
                 arguments: &call.arg_types,
             };
             if let Some(found) = cache.get(&key) {
@@ -1520,7 +1649,7 @@ impl Graph {
         guess: Option<String>,
     ) {
         let call = &d.method.calls[index];
-        if call.receiver == "base" && found.selection.targets.is_empty() {
+        if call.receiver == "base" && found.selection.targets.is_empty() && !found.dialog {
             let mut reason = format!("No matching base definition for {}", call.name);
             if found.outside {
                 reason.push_str(&outside_base(&call.name));

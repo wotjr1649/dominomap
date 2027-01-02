@@ -85,6 +85,7 @@ fn declarations_match(left: &Method, right: &Method) -> bool {
         && left.overrides == right.overrides
         && left.optional == right.optional
         && left.variadic == right.variadic
+        && left.type_params == right.type_params
 }
 
 // What lookup reads besides method names.
@@ -98,6 +99,8 @@ fn same_members(left: &Class, right: &Class) -> bool {
         && left.nested == right.nested
         && left.interface == right.interface
         && left.usings == right.usings
+        && left.type_params == right.type_params
+        && left.delegate == right.delegate
 }
 
 fn groups(class: &Class) -> BTreeMap<&str, Vec<(usize, &Method)>> {

@@ -37,6 +37,12 @@ struct Declaration {
     nested: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     interface: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    type_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    base_args: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    delegate: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +68,8 @@ struct Signature {
     optional: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     variadic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    type_params: Vec<String>,
 }
 
 pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
@@ -86,6 +94,7 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     overrides: m.overrides,
                     optional: m.optional,
                     variadic: m.variadic,
+                    type_params: m.type_params.clone(),
                 })
                 .collect();
             let reachable = |member: &&String| !class.private.contains(*member);
@@ -114,6 +123,9 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
                     file_local: class.file_local,
                     nested: class.nested.clone(),
                     interface: class.interface,
+                    type_params: class.type_params.clone(),
+                    base_args: class.base_args.clone(),
+                    delegate: class.delegate,
                 },
             )
         })
@@ -147,6 +159,7 @@ pub(super) fn decode(bytes: &[u8], scopes: &Scopes) -> serde_json::Result<Types>
                     overrides: m.overrides,
                     optional: m.optional,
                     variadic: m.variadic,
+                    type_params: m.type_params,
                     calls: Vec::new(),
                     effects: Vec::new(),
                 })
@@ -168,6 +181,9 @@ pub(super) fn decode(bytes: &[u8], scopes: &Scopes) -> serde_json::Result<Types>
                     file_local: class.file_local,
                     nested: class.nested,
                     interface: class.interface,
+                    type_params: class.type_params,
+                    base_args: class.base_args,
+                    delegate: class.delegate,
                     usings: scopes.get(at).to_vec(),
                     ..Class::default()
                 },

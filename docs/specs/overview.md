@@ -67,19 +67,21 @@ Nested types, `using static`, `global using` and `new Box<T>()` written without 
 
 ### Inherited methods and casts
 
-A receiver takes the type that a cast or `as` writes, also through parentheses, around `this` or around `base.Channel`. A cast to a type outside the sources stays unresolved.
+A receiver takes the type that a cast or `as` writes, also through parentheses, around `this` or around `base.Channel`. A call on a cast to a type outside the sources is reported, as unresolved, only where a scanned method has the called name.
 
-When the receiver's type has no method that matches, lookup follows its scanned base classes, or the interfaces that an interface extends, and takes the nearest declaration that does. This covers calls on a receiver, static calls through a derived type name and calls without a receiver. `base.` starts above the current class. A private method is reached only inside its type, and a protected one there and in derived types.
+When the receiver's type has no method that matches, lookup follows its scanned base classes, or the interfaces that an interface extends, and takes the nearest declaration that does. This covers calls on a receiver, static calls through a derived type name and calls without a receiver. `base.` starts above the current class and passes over its members. A private method is reached only inside its type, and a protected one there and in derived types.
 
-- A nearer method hides a farther one with the same parameters, and a nearer method that takes the arguments wins over a better match farther away.
+- A nearer method hides a farther one with the same parameters, and a nearer method that takes the arguments wins over a better match farther away. The type arguments that a base list writes replace the type parameters of the base before parameters are compared.
 - An override runs in place of the method that it overrides.
-- A nearer event, or a field or property of type `Action` or `Func`, ends the search because C# calls it instead.
+- A nearer event, or a field or property of a delegate type, ends the search because C# calls it instead. A scanned type is read for what it declares. Of the types outside the sources, `Action` and `Func` are known to be delegates.
+- A call that writes type arguments takes only a method with as many type parameters. Type arguments are not inferred, so a method with type parameters is not certain to take a call that writes none.
+- An `int` argument also matches a `uint` or `ulong` parameter, because C# converts a constant that fits and constants are not told apart.
 
-A link found in a base is inferred, with the reason, when the argument types cannot show that a nearer method takes the call, a nearer method has optional or `params` parameters, a nearer member has a type named `dynamic` or ending in `Handler`, `Callback` or `Delegate`, several scanned types can be the base, or a base outside the sources sits in between. When nothing matches and a base is outside the sources, the step is unresolved and says that the base may declare the name.
+A link found in a base is inferred, with the reason, when the argument types cannot show that a nearer method takes the call, a nearer method has optional or `params` parameters or may hide it through a type argument, a nearer member has a type that may be a delegate, such as `dynamic` or an unknown type outside the sources, several scanned types can be the base, or a base outside the sources sits in between. When nothing matches and a base is outside the sources, the step is unresolved and says that the base may declare the name.
 
 An explicit interface implementation such as `Response IOrders.Save(Request request)` is listed with its interface, as `OrderClient.IOrders.Save`. No receiver of the class type links to it. A generated client that casts itself, `((IOrders)(this)).Save(request)`, reaches the contract operation.
 
-A link names the method that the written type declares or inherits. An override in a derived class can replace it at run time and is not followed, just as for a call on `this`. Interface dispatch is not followed either. Method type arguments are not matched, and a member of a delegate type with another name does not end the search, so either can give a wrong link.
+A link names the method that the written type declares or inherits. An override in a derived class can replace it at run time and is not followed, just as for a call on `this`. Interface dispatch is not followed either.
 
 ## Search and output
 

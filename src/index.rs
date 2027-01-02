@@ -218,7 +218,7 @@ fn seed(path: &str, sql_reader: sql::Reader) -> Sha256 {
     let extension = extension(path);
     // Changing a reader's facts invalidates only files of that type.
     match extension.as_str() {
-        "cs" => sum.update(b"evidence-v13\0"),
+        "cs" => sum.update(b"evidence-v14\0"),
         "csproj" => sum.update(b"project-v3\0"),
         "sql" => match sql_reader {
             sql::Reader::Legacy => sum.update(b"dynamic-v6\0"),
@@ -518,19 +518,23 @@ pub(crate) fn refresh(
         ..Changed::default()
     };
     let mut facts = BTreeMap::new();
+    // C# facts are kept apart, so that merging them can take them over.
+    let mut code = BTreeMap::new();
     let mut query = db.prepare("SELECT hash, facts FROM contents")?;
     let mut rows = query.query([])?;
     let mut cache = managed::Cache::new(db)?;
     while let Some(row) = rows.next()? {
         let hash: Vec<u8> = row.get(0)?;
         let parsed: Facts = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
-        if let Facts::CSharp(types) = &parsed {
-            cache.remember(&hash, types)?;
-        }
         if touched.contains(&hash) {
             changed.mark(&parsed);
         }
-        facts.insert(hash, parsed);
+        if let Facts::CSharp(types) = parsed {
+            cache.remember(&hash, &types)?;
+            code.insert(hash, types);
+        } else {
+            facts.insert(hash, parsed);
+        }
     }
     db.execute(
         "DELETE FROM contents WHERE NOT EXISTS
@@ -551,24 +555,24 @@ pub(crate) fn refresh(
     let mut declared = Declarations::default();
     let mut friends = Vec::new();
     for (file, hash) in &paths {
-        match &facts[hash] {
-            Facts::Project(_) => {}
-            Facts::Sql(objects) => sql.push((file.as_str(), objects)),
-            Facts::CSharp(types) => {
-                let owners = projects.owners(file);
-                if types.contains_key(csharp::FRIEND) {
-                    friends.extend(owners.iter().cloned());
-                }
-                for project in &owners {
-                    let types = types
-                        .iter()
-                        .map(|(name, class)| (name.as_str(), class.public, class.file_local));
-                    declared.add(project, types);
-                }
-                if !owners.is_empty() {
-                    sources.push((file, owners, types));
-                }
+        let Some(types) = code.get(hash) else {
+            if let Facts::Sql(objects) = &facts[hash] {
+                sql.push((file.as_str(), objects));
             }
+            continue;
+        };
+        let owners = projects.owners(file);
+        if types.contains_key(csharp::FRIEND) {
+            friends.extend(owners.iter().cloned());
+        }
+        for project in &owners {
+            let types = types
+                .iter()
+                .map(|(name, class)| (name.as_str(), class.public, class.file_local));
+            declared.add(project, types);
+        }
+        if !owners.is_empty() {
+            sources.push((file, owners, hash));
         }
     }
     for project in &friends {
@@ -576,15 +580,29 @@ pub(crate) fn refresh(
     }
     let projects = &scan.projects;
     // As a partial refresh does, read these names from what each file wrote.
-    let written = || sources.iter().flat_map(|(_, _, types)| types.iter());
+    let written = || sources.iter().flat_map(|(_, _, hash)| code[*hash].iter());
     let constructed = constructions(written().map(|(_, class)| class));
     let names = method_names(written().map(|(name, class)| (name.as_str(), class)));
-    for (file, owners, types) in &sources {
+    // Facts are moved into the merged classes, and copied only while a later
+    // file with the same content needs them. A second copy of every fact would
+    // otherwise stay alive while the graph is built.
+    let mut uses = HashMap::new();
+    for (_, _, hash) in &sources {
+        *uses.entry(*hash).or_insert(0) += 1;
+    }
+    for (file, owners, hash) in &sources {
+        let left = uses.entry(*hash).or_default();
+        *left -= 1;
+        let types = if *left == 0 {
+            code.remove(*hash)
+        } else {
+            code.get(*hash).cloned()
+        };
         merge_types(
             &mut classes,
             file,
             owners,
-            csharp::localize(file, (*types).clone()),
+            csharp::localize(file, types.context("facts of a listed file")?),
             &declared,
             projects,
         );

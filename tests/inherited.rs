@@ -552,3 +552,246 @@ fn an_inherited_method_carries_a_button_to_a_table() {
     assert_links(&out, FROM, &[("Acme.Data.Store.Save", "confirmed")], &[]);
     assert!(out.contains("dbo.Orders"), "{out}");
 }
+
+#[test]
+fn a_type_argument_replaces_the_parameter_before_hiding() {
+    let types = "namespace Acme.Data {
+        public class Repo<T> { public void Save(T item) { } }
+        public class Numbers : Repo<int> { public void Save(string text) { } }
+        public class Names : Repo<string> { public void Save(string text) { } }
+        public class Deep : Numbers { } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "Numbers numbers; Deep deep; Names names;",
+        "numbers.Save(1); deep.Save(2); names.Save(Read());",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Types.cs", types)]);
+    let out = trace(dir.path());
+    // Repo<int>.Save(int) is not what Save(string) declares, Repo<string>'s is.
+    assert_eq!(
+        links(&out, FROM, "Acme.Data.Repo<>.Save"),
+        ["confirmed", "confirmed"],
+        "{out}"
+    );
+    assert_links(
+        &out,
+        FROM,
+        &[("Acme.Data.Names.Save", "confirmed")],
+        &["Acme.Data.Numbers.Save"],
+    );
+}
+
+#[test]
+fn a_call_on_base_ignores_the_members_of_its_own_class() {
+    let types = "namespace Acme.Data {
+        public class Store { public void Save() { } }
+        public class Local : Store {
+            public new System.Action Save;
+            public void Flush() { base.Save(); } } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "Local local;",
+        "local.Flush();",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Types.cs", types)]);
+    let out = trace(dir.path());
+    assert_links(
+        &out,
+        "Acme.Data.Local.Flush",
+        &[("Acme.Data.Store.Save", "confirmed")],
+        &[],
+    );
+}
+
+#[test]
+fn a_dialog_opened_through_base_is_still_one() {
+    let form = "namespace Acme.Ui {
+        class OrderForm : Form {
+            void Init() { this.btn.Text = \"Go\"; this.btn.Click += Go_Click; }
+            void Go_Click(object sender, EventArgs e) { base.ShowDialog(); }
+        } }";
+    let dir = sources(&[("Form.cs", form)]);
+    let out = trace(dir.path());
+    assert!(out.contains("WinForms dialog call"), "{out}");
+    assert!(!out.contains("No matching base definition"), "{out}");
+}
+
+#[test]
+fn an_integer_constant_can_reach_an_unsigned_parameter() {
+    let types = "namespace Acme.Data {
+        public class Wide { public void Put(long value) { } }
+        public class Narrow : Wide { public void Put(uint value) { } }
+        public class Only { public void Put(ulong value) { } } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "Narrow narrow; Only only;",
+        "narrow.Put(1); only.Put(2);",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Types.cs", types)]);
+    let out = trace(dir.path());
+    // A constant picks the uint overload, a variable the long one.
+    assert_links(
+        &out,
+        FROM,
+        &[
+            ("Acme.Data.Narrow.Put", "inferred"),
+            ("Acme.Data.Wide.Put", "inferred"),
+            ("Acme.Data.Only.Put", "confirmed"),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn a_generic_method_takes_only_the_type_arguments_it_declares() {
+    let types = "namespace Acme.Data {
+        public class Order { }
+        public class Root {
+            public void Load() { }
+            public T Get<T>(int id) { return default; } }
+        public class Mid : Root {
+            public void Load<T>() { }
+            public Order Get(int id) { return null; } }
+        public class Leaf : Mid { } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "Leaf leaf;",
+        "leaf.Load(); leaf.Get<Order>(5);",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Types.cs", types)]);
+    let out = trace(dir.path());
+    // Nothing infers `T` of `Load<T>()`, so it is not certain that it hides.
+    assert_links(
+        &out,
+        FROM,
+        &[("Acme.Data.Root.Get", "confirmed")],
+        &["Acme.Data.Mid.Get"],
+    );
+    let root = links(&out, FROM, "Acme.Data.Root.Load");
+    let mid = links(&out, FROM, "Acme.Data.Mid.Load");
+    assert_eq!(root, ["inferred"], "{out}");
+    assert!(mid.iter().all(|found| *found == "inferred"), "{out}");
+    // The other way round: a written type argument passes over `Load()`.
+    let swapped = types
+        .replace("public void Load() { }", "public void Load<T>() { }")
+        .replace(
+            "public void Load<T>() { }\n            public Order",
+            "public void Load() { }\n            public Order",
+        );
+    write(dir.path(), "Types.cs", &swapped);
+    write(dir.path(), "Form.cs", &form_with("leaf.Load<int>();"));
+    let out = trace(dir.path());
+    assert_links(
+        &out,
+        FROM,
+        &[("Acme.Data.Root.Load", "confirmed")],
+        &["Acme.Data.Mid.Load"],
+    );
+}
+
+fn form_with(body: &str) -> String {
+    form("using Acme.Data;", "Acme.Ui", "Leaf leaf;", body)
+}
+
+#[test]
+fn a_delegate_member_of_any_name_is_what_is_called() {
+    let store = "namespace Acme.Data { public class Root { public void Save() { } } }";
+    let types = "namespace Acme.Data {
+        public delegate void Saver();
+        public class Settings { }
+        public class Declared : Root { public new Saver Save; }
+        public class Library : Root { public new System.Threading.ThreadStart Save; }
+        public class Plain : Root { public new Settings Save { get; set; } } }";
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "Declared declared; Library library; Plain plain;",
+        "declared.Save(); library.Save(); plain.Save();",
+    );
+    let dir = sources(&[("Form.cs", &form), ("Store.cs", store), ("Types.cs", types)]);
+    let out = trace(dir.path());
+    // A scanned class is no delegate, and an unscanned type may be one.
+    assert_eq!(
+        links(&out, FROM, "Acme.Data.Root.Save"),
+        ["inferred", "confirmed"],
+        "{out}"
+    );
+    assert!(
+        out.contains("No matching definition for Declared.Save"),
+        "{out}"
+    );
+    // The declaration of the member's type changes what an unedited caller does.
+    write(
+        dir.path(),
+        "Types.cs",
+        &types.replace("public delegate void Saver();", ""),
+    );
+    let out = trace(dir.path());
+    assert_eq!(
+        links(&out, FROM, "Acme.Data.Root.Save"),
+        ["inferred", "inferred", "confirmed"],
+        "{out}"
+    );
+    write(
+        dir.path(),
+        "Saver.cs",
+        "namespace Acme.Data { public class Saver { } }",
+    );
+    let out = trace(dir.path());
+    assert_eq!(
+        links(&out, FROM, "Acme.Data.Root.Save"),
+        ["confirmed", "inferred", "confirmed"],
+        "{out}"
+    );
+    write(
+        dir.path(),
+        "Saver.cs",
+        "namespace Acme.Data { public delegate void Saver(); }",
+    );
+    let check = || {
+        let out = trace(dir.path());
+        assert_eq!(
+            links(&out, FROM, "Acme.Data.Root.Save"),
+            ["inferred", "confirmed"],
+            "{out}"
+        );
+    };
+    check();
+    // An edit of the caller alone still reads what the member's type is.
+    write(
+        dir.path(),
+        "Form.cs",
+        &form.replace("declared.Save();", "declared.Save(); ;"),
+    );
+    check();
+}
+
+#[test]
+fn a_cast_to_an_unscanned_type_is_reported_only_for_a_scanned_name() {
+    let form = form(
+        "using Acme.Data;",
+        "Acme.Ui",
+        "object grid;",
+        "((ISupportInitialize)(grid)).BeginInit(); (grid as System.ComponentModel.ISupportInitialize).EndInit();",
+    );
+    let other = "namespace Acme.Data { public class Other { public void Idle() { } } }";
+    let dir = sources(&[("Form.cs", &form), ("Store.cs", STORE), ("Other.cs", other)]);
+    let out = trace(dir.path());
+    assert!(
+        !out.contains("BeginInit") && !out.contains("EndInit"),
+        "{out}"
+    );
+    // A scanned method of that name may be what such a call reaches.
+    write(
+        dir.path(),
+        "Other.cs",
+        "namespace Acme.Data { public class Other { public void BeginInit() { } public void EndInit() { } } }",
+    );
+    let out = trace(dir.path());
+    assert!(gap(&out, FROM, "BeginInit").contains("unresolved"), "{out}");
+    assert!(gap(&out, FROM, "EndInit").contains("unresolved"), "{out}");
+}

@@ -47,7 +47,7 @@ struct Names {
     // The file declares `InternalsVisibleTo`. Rows of an older reader lack this
     // name, which sends the refresh to a full comparison before it reads any
     // other facts of theirs.
-    #[serde(rename = "f3")]
+    #[serde(rename = "f4")]
     friend: bool,
 }
 
@@ -68,7 +68,9 @@ fn names(types: &csharp::Types) -> Names {
             typed.extend(members.map(|member| (owner.to_owned(), member.clone())));
         }
         for call in class.methods.iter().flat_map(|m| &m.calls) {
-            if call.construction || receiver_type(owner, class, call).is_some() {
+            // A cast to a type outside the sources is reported only where a
+            // scanned method has the called name, as for an unknown receiver.
+            if call.construction || (receiver_type(owner, class, call).is_some() && !call.cast) {
                 continue;
             }
             let bare = !call.hidden && !call.receiver.contains('.');
