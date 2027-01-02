@@ -7,8 +7,11 @@ use rusqlite::Connection;
 
 use super::{Changed, Member, Projects, Summary, classes::Plan, types};
 use crate::{
-    csharp::{Class, Method, Types},
-    graph::{qualified, receiver_type},
+    csharp::{
+        Class, Method, Types,
+        lookup::{candidates, namespace_of},
+    },
+    graph::{receiver_names, receiver_type},
 };
 
 // An entry per method in declaration order, including methods with no calls.
@@ -22,6 +25,8 @@ fn simple(owner: &str, class: &Class) -> bool {
     // the text or producing a different lookup key by stripping the comment.
     let unsafe_key = |s: &str| s.contains(['/', '"', '\'', '#']);
     if unsafe_key(owner)
+        // Its identity names the file, which these summaries do not.
+        || class.file_local
         || class.contract
         || class.channel.is_some()
         || !class.bases.is_empty()
@@ -54,10 +59,9 @@ pub(super) fn encode(types: &Types) -> serde_json::Result<Vec<u8>> {
         for method in &class.methods {
             let mut calls = Vec::new();
             for call in &method.calls {
-                let Some(ty) = receiver_type(owner, class, call) else {
-                    continue;
-                };
-                calls.push((qualified(owner, ty), call.name.clone()));
+                for ty in receiver_names(owner, class, call) {
+                    calls.push((ty.to_owned(), call.name.clone()));
+                }
             }
             calls.sort_unstable();
             calls.dedup();
@@ -74,6 +78,21 @@ fn declarations_match(left: &Method, right: &Method) -> bool {
         && left.params == right.params
         && left.param_names == right.param_names
         && left.inheritable == right.inheritable
+        && left.is_static == right.is_static
+        && left.access == right.access
+}
+
+// What lookup reads besides method names.
+fn same_members(left: &Class, right: &Class) -> bool {
+    left.fields == right.fields
+        && left.properties == right.properties
+        && left.statics == right.statics
+        && left.private == right.private
+        && left.events == right.events
+        && left.hidden == right.hidden
+        && left.nested == right.nested
+        && left.interface == right.interface
+        && left.usings == right.usings
 }
 
 fn groups(class: &Class) -> BTreeMap<&str, Vec<(usize, &Method)>> {
@@ -94,7 +113,7 @@ fn compare(before: &Types, after: &Types, owners: &[String], names: &mut Names) 
     let mut mask = Mask::new();
     for (owner, class) in after {
         let prior = &before[owner];
-        if !simple(owner, prior) || !simple(owner, class) || class.fields != prior.fields {
+        if !simple(owner, prior) || !simple(owner, class) || !same_members(class, prior) {
             return None;
         }
         let mut selected = vec![false; class.methods.len()];
@@ -142,8 +161,14 @@ pub(super) fn narrow(
     plan: &mut Plan,
     changed: &mut Changed,
 ) -> Result<()> {
+    // Callers through another class's member are not listed by method.
+    if plan.exposed {
+        return Ok(());
+    }
     let mut read = db.prepare("SELECT facts FROM contents WHERE hash=?")?;
     let mut names = Names::new();
+    // Types of removed files. Any call that could name one is compared again.
+    let mut removed_types: HashMap<String, Vec<String>> = HashMap::new();
     let mut edits = HashMap::new();
     for (i, file) in files.iter().enumerate() {
         let Some(old) = previous.get(file.path) else {
@@ -160,6 +185,10 @@ pub(super) fn narrow(
                 if !simple(owner, class) {
                     return Ok(());
                 }
+                removed_types
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend_from_slice(earlier);
                 let removed = names.entry(owner.clone()).or_default();
                 for name in groups(class).into_keys() {
                     removed
@@ -192,26 +221,42 @@ pub(super) fn narrow(
             }
             let calls: Option<Calls> = serde_json::from_slice(&summaries[file.hash].method_calls)?;
             let Some(calls) = calls else { continue };
+            // Every name that a call judged again can mean.
+            let mut looked = HashSet::new();
             for (owner, methods) in calls {
+                let summary = &summaries[file.hash];
+                let usings = (summary.links.iter().position(|links| links.name == owner))
+                    .map_or(&[][..], |at| summary.scopes.get(at));
                 let selected = mask
                     .entry(owner.clone())
                     .or_insert_with(|| vec![false; methods.len()]);
                 for (slot, uses) in selected.iter_mut().zip(methods) {
-                    for (ty, name) in uses {
-                        let Some(targets) = names.get(&ty).and_then(|m| m.get(&name)) else {
-                            continue;
-                        };
-                        for project in &file.owners {
-                            if targets.iter().any(|t| projects.references(project, t)) {
-                                *slot = true;
-                                if !keep_file {
-                                    changed
-                                        .rebind
-                                        .entry((project.clone(), owner.clone()))
-                                        .or_default()
-                                        .insert((ty.clone(), name.clone()));
+                    let mut again = false;
+                    for (written, name) in &uses {
+                        for ty in candidates(namespace_of(&owner), usings, written) {
+                            let renamed = names.get(&ty).and_then(|m| m.get(name));
+                            let targets: Vec<_> = (renamed.into_iter())
+                                .chain(removed_types.get(&ty))
+                                .flatten()
+                                .collect();
+                            for project in &file.owners {
+                                if targets.iter().any(|t| projects.references(project, t)) {
+                                    *slot = true;
+                                    again = true;
+                                    if !keep_file {
+                                        changed
+                                            .rebind
+                                            .entry((project.clone(), owner.clone()))
+                                            .or_default()
+                                            .insert((ty.clone(), name.clone()));
+                                    }
                                 }
                             }
+                        }
+                    }
+                    if again && !keep_file {
+                        for (written, _) in &uses {
+                            looked.extend(candidates(namespace_of(&owner), usings, written));
                         }
                     }
                 }
@@ -227,7 +272,9 @@ pub(super) fn narrow(
                 }
             }
             if !keep_file {
-                plan.limit_receivers(i, files, summaries, |ty| names.contains_key(ty));
+                // The graph looks up each such call in full, so all that it
+                // can reach is read, not only the types that changed.
+                plan.limit_receivers(i, files, summaries, |ty| looked.contains(ty));
             }
         }
         // Deleted declarations still require node reconciliation, even if

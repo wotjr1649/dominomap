@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,10 +12,15 @@ use crate::search::Span;
 
 mod evidence;
 mod guards;
+pub(crate) mod lookup;
 mod search;
 use evidence::{describe, result_target};
+use lookup::{Using, dotted};
 
 pub(crate) type Types = BTreeMap<String, Class>;
+
+// The entry of a file that declares `InternalsVisibleTo`. No type has this name.
+pub(crate) const FRIEND: &str = "`friend";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct Class {
@@ -26,20 +34,100 @@ pub(crate) struct Class {
     // Another file can hold more of this class.
     #[serde(skip)]
     pub partial: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
+    // Fields and properties that are `static` or `const`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub statics: BTreeSet<String>,
+    // Fields, properties and events that derived classes cannot see.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub private: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub events: BTreeSet<String>,
+    // The class's type parameters, which hide a type of the same name in it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
+    // Nested types, which hide that name here and in derived types.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested: BTreeSet<String>,
+    // An interface takes members from those it extends; a class does not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interface: bool,
+    // A part of it is declared `public`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    // A `file` type, which only its own file can name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_local: bool,
+    // The positions in `bases` that can name a base class: the first entry of a
+    // class, unless it is named like an interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<usize>,
+    // The directives that this file's declaration can see.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usings: Vec<Using>,
+    // The full types of fields and properties, where lookup found them.
+    #[serde(skip)]
+    pub members: BTreeMap<String, String>,
 }
 
-// `global::Shop.Repo<Order>` names the type `Shop.Repo`.
-pub(crate) fn base_type(base: &str) -> &str {
-    base.split('<')
-        .next()
-        .unwrap_or(base)
-        .trim_start_matches("global::")
+// Parts a `file` type's name from the file that makes it a type of its own.
+const LOCAL: char = '#';
+
+// The name that the sources write.
+pub(crate) fn plain(name: &str) -> &str {
+    name.split_once(LOCAL).map_or(name, |(written, _)| written)
 }
 
-// The same type without its namespace.
+// Two files can each declare a `file` type of one name, also beside an ordinary
+// type of that name. Each is a type of its own, so its identity names its file.
+pub(crate) fn localize(file: &str, types: Types) -> Types {
+    if !types.values().any(|class| class.file_local) {
+        return types;
+    }
+    let path: String = file.bytes().map(|byte| format!("{byte:02x}")).collect();
+    types
+        .into_iter()
+        .map(|(name, class)| match class.file_local {
+            true => (format!("{name}{LOCAL}{path}"), class),
+            false => (name, class),
+        })
+        .collect()
+}
+
+// `global::Shop.Repo<Order>` names the type `Shop.Repo\`1`.
+pub(crate) fn base_type(base: &str) -> String {
+    let name = dotted(base).unwrap_or_else(|| base.to_owned());
+    name.trim_start_matches("global::").to_owned()
+}
+
+// The same type without its namespace and type arguments, as constructors and
+// `using` aliases name it.
 pub(crate) fn base_name(base: &str) -> &str {
-    let name = base_type(base);
-    name.rsplit('.').next().unwrap_or(name)
+    let name = base.split('<').next().unwrap_or(base);
+    let name = name.trim_start_matches("global::");
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.split(['`', LOCAL]).next().unwrap_or(name)
+}
+
+// A name as reports show it: `Box\`2` reads `Box<,>`.
+pub(crate) fn readable(name: &str) -> Cow<'_, str> {
+    let name = plain(name);
+    let mut parts = name.split('`');
+    let first = parts.next().unwrap_or(name);
+    if first.len() == name.len() {
+        return Cow::Borrowed(name);
+    }
+    let mut shown = first.to_owned();
+    for part in parts {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        let count: usize = part[..part.len() - rest.len()].parse().unwrap_or(1);
+        shown.push('<');
+        shown.push_str(&",".repeat(count.saturating_sub(1)));
+        shown.push('>');
+        shown.push_str(rest);
+    }
+    Cow::Owned(shown)
 }
 
 // A wired control, or a declared button whose click another part may wire.
@@ -126,6 +214,52 @@ impl Class {
         }
     }
 
+    // Fields, properties and events that other classes can see.
+    fn shown(&self) -> impl Iterator<Item = &String> {
+        (self.fields.keys())
+            .chain(self.properties.keys())
+            .chain(&self.events)
+            .filter(|name| !self.private.contains(*name))
+    }
+
+    fn drop_members(&mut self, names: &[String]) {
+        for name in names {
+            self.private.remove(name);
+            self.fields.remove(name);
+            self.properties.remove(name);
+            self.statics.remove(name);
+            self.events.remove(name);
+            self.members.remove(name);
+        }
+    }
+
+    // Two parts declare one member only in sources that are not valid C#. What
+    // others can see wins over a private one, so that a part read without its
+    // private members merges the same way. Then a static member wins over an
+    // instance one, so that the type it gives is one that a refresh reads.
+    fn yield_duplicates(&mut self, other: &mut Self) {
+        let theirs: Vec<_> = (other.shown())
+            .filter(|name| self.private.contains(*name))
+            .cloned()
+            .collect();
+        self.drop_members(&theirs);
+        let mine: Vec<_> = (self.shown())
+            .filter(|name| other.private.contains(*name))
+            .cloned()
+            .collect();
+        other.drop_members(&mine);
+        let theirs: Vec<_> = (other.shown())
+            .filter(|name| self.statics.contains(*name) && !other.statics.contains(*name))
+            .cloned()
+            .collect();
+        other.drop_members(&theirs);
+        let mine: Vec<_> = (self.shown())
+            .filter(|name| other.statics.contains(*name) && !self.statics.contains(*name))
+            .cloned()
+            .collect();
+        self.drop_members(&mine);
+    }
+
     // `other` is one file's part. Parts arrive in path order, so the caption of a
     // button does not depend on what a refresh read again.
     pub fn merge(&mut self, mut other: Self) {
@@ -139,8 +273,22 @@ impl Class {
             }
             control.clicks.extend(part.clicks);
         }
+        self.yield_duplicates(&mut other);
         self.fields.extend(other.fields);
+        self.properties.extend(other.properties);
+        self.statics.extend(other.statics);
+        self.private.extend(other.private);
+        self.events.extend(other.events);
+        self.hidden.extend(other.hidden);
+        self.nested.extend(other.nested);
+        self.interface |= other.interface;
+        self.members.extend(other.members);
+        self.usings.extend(other.usings);
+        let offset = self.bases.len();
+        (self.extends).extend(other.extends.iter().map(|at| at + offset));
         self.bases.extend(other.bases);
+        self.public |= other.public;
+        self.file_local |= other.file_local;
         self.contract |= other.contract;
         self.channel = other.channel.or_else(|| self.channel.take());
         for (adapter, commands) in other.commands {
@@ -205,6 +353,23 @@ pub(crate) enum RowState {
     Deleted,
 }
 
+// Who may call a method. `internal` counts as open, and `File` is a member of a
+// `file` type.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum Access {
+    #[default]
+    Open,
+    Protected,
+    Private,
+    File,
+}
+
+impl Access {
+    pub fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct Method {
     pub name: String,
@@ -222,6 +387,10 @@ pub(crate) struct Method {
     // Runs once before the class is first used. A construction does not call it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub static_constructor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_static: bool,
+    #[serde(default, skip_serializing_if = "Access::is_open")]
+    pub access: Access,
     #[serde(default)]
     pub effects: Vec<Effect>,
     pub operation: bool,
@@ -257,6 +426,40 @@ pub(crate) struct Call {
     pub forwards: bool,
     pub site: Site,
     arg_fields: Vec<Option<String>>,
+    // The receiver starts with a name that this method declares.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    // The type parameters of the method and its local functions around this
+    // call, which hide a type of the same name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generics: Vec<String>,
+    // The receiver is written `this.X`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub this_member: bool,
+    // The full names of `local_type`, and of the type and member that a static
+    // receiver can mean. Both are looked up when a file's facts are merged.
+    #[serde(skip)]
+    pub target: Option<String>,
+    #[serde(skip)]
+    pub static_type: Option<(String, String)>,
+    // Where a construction means no type: the ones it would mean if the
+    // internal types of referenced projects were visible.
+    #[serde(skip)]
+    pub hidden_target: Option<String>,
+}
+
+impl Call {
+    // A receiver that can start with a type name: all of it for `Type.Method()`,
+    // or a type and a member for `Type.Member.Method()`.
+    pub fn static_receiver(&self) -> Option<(&str, Option<(&str, &str)>)> {
+        let receiver = self.receiver.as_str();
+        (!self.construction
+            && self.local_type.is_none()
+            && !self.hidden
+            && !self.this_member
+            && !matches!(receiver, "this" | "base" | "Channel" | "base.Channel"))
+        .then(|| (receiver, receiver.rsplit_once('.')))
+    }
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -279,13 +482,15 @@ fn field<'s>(node: Node<'_>, key: &str, source: &'s str) -> &'s str {
 fn attribute(node: Node<'_>, name: &str, source: &str) -> bool {
     children(node)
         .filter(|n| n.kind() == "attribute_list")
-        .flat_map(children)
-        .filter(|n| n.kind() == "attribute")
-        .any(|n| {
-            let qualified = field(n, "name", source);
-            let short = qualified.rsplit('.').next().unwrap_or_default();
-            short.strip_suffix("Attribute").unwrap_or(short) == name
-        })
+        .any(|list| attributed(list, name, source))
+}
+
+fn attributed(list: Node<'_>, name: &str, source: &str) -> bool {
+    children(list).filter(|n| n.kind() == "attribute").any(|n| {
+        let qualified = field(n, "name", source);
+        let short = qualified.rsplit(['.', ':']).next().unwrap_or_default();
+        short.strip_suffix("Attribute").unwrap_or(short) == name
+    })
 }
 
 fn variables(decl: Node<'_>, source: &str, names: &mut BTreeMap<String, String>) {
@@ -471,6 +676,10 @@ struct Body<'s, 'c> {
     calls: Vec<Call>,
     effects: Vec<Effect>,
     local_functions: BTreeSet<String>,
+    // Every name that the whole member declares, in any scope.
+    declared: &'c BTreeSet<String>,
+    // The type parameters in scope.
+    generics: Vec<String>,
     // Inside any lambda or local function.
     nested: bool,
     // Inside one that is not known to run.
@@ -687,6 +896,8 @@ impl Body<'_, '_> {
             calls: Vec::new(),
             effects: Vec::new(),
             local_functions: self.local_functions.clone(),
+            declared: self.declared,
+            generics: self.generics.clone(),
             nested: true,
             deferred: false,
         };
@@ -704,6 +915,8 @@ impl Body<'_, '_> {
             constructor: false,
             setup: false,
             static_constructor: false,
+            is_static: false,
+            access: Access::Private,
             effects: walk.effects,
             operation: false,
             calls: walk.calls,
@@ -729,7 +942,10 @@ impl Body<'_, '_> {
                     return;
                 }
                 let ty = text(f, src);
-                (ty, Some(ty.to_owned()), ty.rsplit('.').next().unwrap())
+                // The constructor is named by the last part, without its type
+                // arguments.
+                let last = f.child_by_field_name("name").unwrap_or(f);
+                (ty, Some(ty.to_owned()), simple_name(last, src))
             }
             "member_access_expression" | "member_binding_expression" => {
                 // `a?.B()` keeps its receiver on the enclosing access.
@@ -801,6 +1017,12 @@ impl Body<'_, '_> {
             forwards: false,
             site: Site::new(self.file, node.start_position().row + 1),
             arg_fields: Vec::new(),
+            hidden: false,
+            generics: Vec::new(),
+            this_member: false,
+            target: None,
+            static_type: None,
+            hidden_target: None,
         });
     }
 
@@ -896,6 +1118,13 @@ impl Body<'_, '_> {
         let receiver_label = target
             .map(|value| describe(value, src).trim_start_matches("this.").to_owned())
             .unwrap_or_else(|| receiver.to_owned());
+        let this_member = target.is_some_and(|value| text(value, src).starts_with("this."));
+        let hidden = !this_member
+            && target.is_some()
+            && receiver_label
+                .split(['.', '<'])
+                .next()
+                .is_some_and(|first| self.declared.contains(first));
         self.calls.push(Call {
             context: self.context(node, expression),
             construction,
@@ -928,6 +1157,12 @@ impl Body<'_, '_> {
             state,
             forwards: simple_call && flow.is_some_and(|f| f.forwards),
             site,
+            hidden,
+            generics: self.generics.clone(),
+            this_member,
+            target: None,
+            static_type: None,
+            hidden_target: None,
         });
 
         // Keep state evidence for locally created tables and explicit filtered copies.
@@ -1132,13 +1367,163 @@ impl Body<'_, '_> {
                 return;
             }
             "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
+                let outer = self.generics.len();
+                self.generics.extend(type_parameters(node, src));
                 self.later(node);
+                self.generics.truncate(outer);
                 return;
             }
             _ => {}
         }
         for part in children(node) {
             self.visit(part);
+        }
+    }
+}
+
+// Names that can hide a type or a member inside one method or constructor.
+fn declared_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+    match node.kind() {
+        "implicit_parameter" => {
+            names.insert(text(node, source).into());
+        }
+        "foreach_statement" => {
+            if let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "identifier"
+            {
+                names.insert(text(left, source).into());
+            }
+        }
+        "parameter"
+        | "variable_declarator"
+        | "catch_declaration"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "declaration_expression"
+        | "parenthesized_variable_designation"
+        | "from_clause"
+        | "let_clause"
+        | "join_clause"
+        | "join_into_clause"
+        | "query_expression" => {
+            for name in node.children_by_field_name("name", &mut node.walk()) {
+                if name.kind() == "identifier" {
+                    names.insert(text(name, source).into());
+                }
+            }
+        }
+        _ => {}
+    }
+    for part in children(node) {
+        declared_names(part, source, names);
+    }
+}
+
+// The `using` directives written directly in a file or namespace. `using static`
+// and `global using` are not followed.
+fn directives(node: Node<'_>, ns: &str, source: &str, usings: &mut Vec<Using>) {
+    let depth = if ns.is_empty() {
+        0
+    } else {
+        ns.split('.').count()
+    };
+    for directive in children(node).filter(|n| n.kind() == "using_directive") {
+        if directive
+            .children(&mut directive.walk())
+            .any(|part| matches!(part.kind(), "static" | "global"))
+        {
+            continue;
+        }
+        let alias = directive.child_by_field_name("name");
+        let Some(target) = children(directive)
+            .filter(|part| Some(*part) != alias && !part.is_extra())
+            .last()
+            .and_then(|target| dotted(text(target, source)))
+        else {
+            continue;
+        };
+        let using = Using {
+            depth,
+            alias: alias.map(|name| text(name, source).into()),
+            target,
+        };
+        if !usings.contains(&using) {
+            usings.push(using);
+        }
+    }
+}
+
+fn type_parameters(node: Node<'_>, source: &str) -> Vec<String> {
+    let list = child(node, "type_parameter_list");
+    let parameters = list
+        .into_iter()
+        .flat_map(children)
+        .filter(|p| !p.is_extra());
+    parameters
+        .map(|p| field(p, "name", source).to_owned())
+        .collect()
+}
+
+// Properties, events and nested names, and which fields are shared or private.
+fn members(node: Node<'_>, body: Node<'_>, source: &str, class: &mut Class) {
+    let interface = node.kind() == "interface_declaration";
+    class.hidden.extend(type_parameters(node, source));
+    for member in children(body) {
+        let modifiers: Vec<_> = children(member)
+            .filter(|n| n.kind() == "modifier")
+            .map(|n| text(n, source))
+            .collect();
+        let shared = modifiers.iter().any(|m| matches!(*m, "static" | "const"));
+        let private = !interface
+            && !modifiers
+                .iter()
+                .any(|m| matches!(*m, "public" | "protected" | "internal"));
+        let declarators = || {
+            child(member, "variable_declaration")
+                .into_iter()
+                .flat_map(children)
+                .filter(|n| n.kind() == "variable_declarator")
+                .map(|n| field(n, "name", source))
+        };
+        let mut found = Vec::new();
+        match member.kind() {
+            "field_declaration" => found.extend(declarators()),
+            "event_field_declaration" => {
+                for name in declarators() {
+                    class.events.insert(name.into());
+                    found.push(name);
+                }
+            }
+            "event_declaration" => {
+                class.events.insert(field(member, "name", source).into());
+                found.push(field(member, "name", source));
+            }
+            // An explicit implementation is not a member that a name reaches.
+            "property_declaration" if child(member, "explicit_interface_specifier").is_none() => {
+                let name = field(member, "name", source);
+                class
+                    .properties
+                    .insert(name.into(), field(member, "type", source).into());
+                found.push(name);
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "struct_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "delegate_declaration" => {
+                class.nested.insert(type_name(member, source));
+            }
+            _ => {}
+        }
+        for name in found {
+            if shared {
+                class.statics.insert(name.into());
+            }
+            if private {
+                class.private.insert(name.into());
+            }
         }
     }
 }
@@ -1150,12 +1535,21 @@ fn read_class(
     blocks: &guards::Blocks,
     class: &mut Class,
 ) {
-    class.contract |=
-        node.kind() == "interface_declaration" && attribute(node, "ServiceContract", source);
-    class.partial |= children(node).any(|n| n.kind() == "modifier" && text(n, source) == "partial");
+    let interface = node.kind() == "interface_declaration";
+    class.interface |= interface;
+    class.contract |= interface && attribute(node, "ServiceContract", source);
+    class.partial |= modified(node, "partial", source);
+    class.public |= modified(node, "public", source);
+    let file_local = modified(node, "file", source);
+    class.file_local |= file_local;
     if let Some(list) = child(node, "base_list") {
-        for base in children(list) {
+        // A primary constructor gives the base class its arguments here.
+        let entries = children(list).filter(|n| n.kind() != "argument_list" && !n.is_extra());
+        for (position, base) in entries.enumerate() {
             let name = text(base, source).replace(' ', "");
+            if position == 0 && node.kind() == "class_declaration" && !interface_name(&name) {
+                class.extends.push(class.bases.len());
+            }
             if let Some((ty, arg)) = name.split_once('<')
                 && ty.rsplit('.').next() == Some("ClientBase")
             {
@@ -1168,11 +1562,13 @@ fn read_class(
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
+    members(node, body, source, class);
     for member in children(body).filter(|member| member.kind() == "field_declaration") {
         if let Some(decl) = child(member, "variable_declaration") {
             variables(decl, source, &mut class.fields);
         }
     }
+    primary_parameters(node, source, class);
     for member in children(body).filter(|member| {
         matches!(
             member.kind(),
@@ -1199,6 +1595,8 @@ fn read_class(
                 param_names.push(field(p, "name", source).into());
             }
         }
+        let mut declared = BTreeSet::new();
+        declared_names(member, source, &mut declared);
         let mut walk = Body {
             file,
             source,
@@ -1208,6 +1606,8 @@ fn read_class(
             calls: Vec::new(),
             effects: Vec::new(),
             local_functions: BTreeSet::new(),
+            declared: &declared,
+            generics: type_parameters(member, source),
             nested: false,
             deferred: false,
         };
@@ -1217,6 +1617,20 @@ fn read_class(
             .map(|n| text(n, source))
             .collect();
         let static_constructor = !method && modifiers.contains(&"static");
+        let has = |modifier| modifiers.contains(&modifier);
+        let access = if static_constructor || has("public") || has("internal") {
+            Access::Open
+        } else if has("protected") {
+            Access::Protected
+        } else if has("private") || node.kind() != "interface_declaration" {
+            Access::Private
+        } else {
+            Access::Open
+        };
+        let access = match access {
+            Access::Open | Access::Protected if file_local => Access::File,
+            _ => access,
+        };
         if let Some(initializer) = child(member, "constructor_initializer") {
             walk.initializer(initializer, field(member, "name", source));
         } else if !method
@@ -1241,6 +1655,8 @@ fn read_class(
                 params,
                 param_names,
                 constructor: !method,
+                is_static: method && modifiers.contains(&"static"),
+                access,
                 effects: walk.effects,
                 inheritable: method
                     && !modifiers.contains(&"static")
@@ -1254,35 +1670,100 @@ fn read_class(
     }
 }
 
+// A class's primary constructor parameters are its private members: they hide
+// a type of the same name and type a receiver.
+fn primary_parameters(node: Node<'_>, source: &str, class: &mut Class) {
+    if node.kind() != "class_declaration" {
+        return;
+    }
+    let Some(list) = child(node, "parameter_list") else {
+        return;
+    };
+    for parameter in children(list).filter(|p| p.kind() == "parameter") {
+        let name = field(parameter, "name", source);
+        // A member of the same name is what the class's code reaches.
+        if !class.fields.contains_key(name) && !class.properties.contains_key(name) {
+            let ty = field(parameter, "type", source);
+            class.fields.insert(name.into(), ty.into());
+            class.private.insert(name.into());
+        }
+    }
+}
+
+// The name in a type's identity: `Box\`1` for `Box<T>`.
+fn type_name(decl: Node<'_>, source: &str) -> String {
+    let name = field(decl, "name", source);
+    let Some(list) = child(decl, "type_parameter_list") else {
+        return name.into();
+    };
+    let arity = children(list).filter(|n| !n.is_extra()).count();
+    format!("{name}`{arity}")
+}
+
+// By convention an interface is `I` and a capital letter.
+fn interface_name(base: &str) -> bool {
+    let mut letters = base_name(base).chars();
+    letters.next() == Some('I') && letters.next().is_some_and(char::is_uppercase)
+}
+
+fn modified(node: Node<'_>, modifier: &str, source: &str) -> bool {
+    children(node).any(|n| n.kind() == "modifier" && text(n, source) == modifier)
+}
+
+// `[assembly: InternalsVisibleTo(..)]`, also inside `#if`.
+fn befriends(root: Node<'_>, source: &str) -> bool {
+    children(root).any(|node| match node.kind() {
+        "global_attribute" => attributed(node, "InternalsVisibleTo", source),
+        kind => kind.starts_with("preproc") && befriends(node, source),
+    })
+}
+
 fn declarations(
     node: Node<'_>,
     ns: &str,
+    usings: &[Using],
     file: &str,
     source: &str,
     blocks: &guards::Blocks,
     types: &mut Types,
 ) {
     let mut ns = ns.to_owned();
+    let mut usings = usings.to_vec();
+    directives(node, &ns, source, &mut usings);
     for decl in children(node) {
-        let name = field(decl, "name", source);
+        let name = type_name(decl, source);
         let qualified = if ns.is_empty() {
-            name.into()
+            name
         } else {
             format!("{ns}.{name}")
         };
         match decl.kind() {
             "class_declaration" | "interface_declaration" => {
                 let class = types.entry(qualified).or_default();
+                for using in &usings {
+                    if !class.usings.contains(using) {
+                        class.usings.push(using.clone());
+                    }
+                }
                 read_class(decl, file, source, blocks, class);
+            }
+            // Only their names take part in lookup.
+            "struct_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "delegate_declaration" => {
+                let class = types.entry(qualified).or_default();
+                class.public |= modified(decl, "public", source);
+                class.file_local |= modified(decl, "file", source);
             }
             "namespace_declaration" => {
                 if let Some(body) = decl.child_by_field_name("body") {
-                    declarations(body, &qualified, file, source, blocks, types);
+                    declarations(body, &qualified, &usings, file, source, blocks, types);
                 }
             }
             "file_scoped_namespace_declaration" => {
                 ns = qualified;
-                declarations(decl, &ns, file, source, blocks, types);
+                declarations(decl, &ns, &usings, file, source, blocks, types);
             }
             _ => {}
         }
@@ -1297,7 +1778,10 @@ pub(crate) fn extract(file: &str, source: &str, types: &mut Types) -> Result<Vec
         .ok_or_else(|| anyhow::anyhow!("Cannot parse {file}"))?;
     ensure!(!tree.root_node().has_error(), "C# syntax error in {file}");
     let blocks = guards::Blocks::default();
-    declarations(tree.root_node(), "", file, source, &blocks, types);
+    declarations(tree.root_node(), "", &[], file, source, &blocks, types);
+    if befriends(tree.root_node(), source) {
+        types.entry(FRIEND.into()).or_default();
+    }
     // A class that is not partial is complete here, so only the text of its
     // buttons is stored. A partial class is filtered again after its parts are
     // merged.

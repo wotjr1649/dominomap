@@ -73,7 +73,7 @@ Switching readers in the same database refreshes SQL facts and affected links. C
 
 ## How it works
 
-The CLI follows event handlers, typed calls, WCF operations and adapter commands through procedures to SQL reads and writes. It uses project references, receiver types and arguments to narrow down same-name calls, and lists a call on an unknown receiver as unresolved when a scanned method has that name. Where several candidates remain or a call sits inside a lambda or local function, the report marks the link as inferred.
+The CLI follows event handlers, typed calls, WCF operations and adapter commands through procedures to SQL reads and writes. It uses project references, receiver types and arguments to narrow down same-name calls, and lists a call on an unknown receiver as unresolved when a scanned method has that name. It finds a receiver's type through namespaces, `using` directives, properties, inherited members and static type names. Where several candidates remain or a call sits inside a lambda or local function, the report marks the link as inferred.
 
 The reason column shows arguments, conditions and locations. Numbers such as `#002` identify occurrences within a method. They describe code order, which can differ from runtime order. Expressions retain identifiers and simple column keys while masking ordinary string and numeric values.
 
@@ -84,7 +84,7 @@ Each query reads and hashes the full content of the source files on up to eight 
 ## Limits
 
 - This prototype reads UTF-8 C# and T-SQL locally. It does not run the target or verify runtime data, deployment or database changes.
-- Project matching supports simple SDK projects and literal `Compile` and `ProjectReference` paths. It does not evaluate MSBuild. Row state tracking covers the first argument and the filter patterns in the examples.
+- Project matching supports simple SDK projects and literal `Compile` and `ProjectReference` paths. It does not evaluate MSBuild. Type names are looked up among scanned sources, without nested types, `using static`, `global using` or casts. Row state tracking covers the first argument and the filter patterns in the examples.
 - View content and triggers are not analyzed. `impact` on a table does not reach callers that use it only through them.
 - A partial path reports the unresolved step and exits successfully. So does a query over damaged SQL, whose unread parts the summary counts. Missing or ambiguous starting points, file errors and database errors return a failure status.
 - Dynamic SQL analysis covers literal text, concatenation, local variable assignments, `IF/ELSE` branches and `WHILE` loops. It does not evaluate loop conditions, arbitrary functions or remote execution.
